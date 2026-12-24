@@ -279,58 +279,9 @@ def _quality_badge(height, fps=30):
     return f"SD{fps_str}"
 
 
-def extract_via_invidious(video_id):
-    if not video_id:
+def parse_invidious_payload(inv_data, video_id, chosen_inst="https://yt.chocolatemoo53.com"):
+    if not inv_data or ('adaptiveFormats' not in inv_data and 'formatStreams' not in inv_data):
         return None
-
-    def try_instance(inst):
-        api_url = f"{inst}/api/v1/videos/{video_id}"
-        raw = None
-        try:
-            from curl_cffi import requests as cffi_requests
-            r = cffi_requests.get(api_url, impersonate="chrome", timeout=7, verify=False)
-            if r.status_code == 200:
-                raw = r.text
-        except Exception:
-            pass
-        if not raw:
-            req = urllib.request.Request(api_url, headers={'User-Agent': DEFAULT_UA})
-            with urllib.request.urlopen(req, context=SSL_CTX, timeout=7.0) as resp:
-                raw = resp.read().decode('utf-8', errors='ignore')
-        if not raw or not raw.strip().startswith('{'):
-            return None
-        data = json.loads(raw)
-        if 'adaptiveFormats' in data or 'formatStreams' in data:
-            return inst, data
-        return None
-
-    chosen_inst = None
-    inv_data = None
-    # Try primary companion-backed instance immediately without waiting for directory lookup
-    for inst in PRIMARY_INVIDIOUS_INSTANCES:
-        try:
-            res = try_instance(inst)
-            if res:
-                chosen_inst, inv_data = res
-                break
-        except Exception:
-            continue
-
-    if not inv_data:
-        for inst in get_invidious_instances():
-            if inst in PRIMARY_INVIDIOUS_INSTANCES:
-                continue
-            try:
-                res = try_instance(inst)
-                if res:
-                    chosen_inst, inv_data = res
-                    break
-            except Exception:
-                continue
-
-    if not inv_data:
-        return None
-
     adaptive = inv_data.get('adaptiveFormats', [])
     duration = int(inv_data.get('lengthSeconds') or 0)
 
@@ -363,13 +314,13 @@ def extract_via_invidious(video_id):
 
     for f in adaptive:
         mime = f.get('type', '')
-        res = f.get('resolution')
+        res = f.get('resolution') or f.get('qualityLabel')
         if 'video' in mime and res and f.get('url'):
-            height_str = res.rstrip('pP')
-            if not height_str.isdigit():
+            m_res = re.match(r'^(\d{3,4})p', str(res))
+            if not m_res:
                 continue
-            height = int(height_str)
-            itag = str(f.get('itag', res))
+            height = int(m_res.group(1))
+            itag = str(f.get('itag', f"{height}p"))
             clen = int(f.get('clen') or 0)
             if not clen and f.get('bitrate') and duration:
                 clen = int(duration * int(f['bitrate']) / 8)
@@ -403,7 +354,6 @@ def extract_via_invidious(video_id):
             if not existing:
                 by_res[height] = entry
             else:
-                # Prefer H.264 (avc1) MP4 for universal playback & instant stream-copy muxing
                 new_score = (2 if is_avc1 else (1 if is_mp4 else 0), fps, clen)
                 old_score = (2 if existing['is_avc1'] else (1 if existing['is_mp4'] else 0), existing['fps'], existing['video_filesize'])
                 if new_score > old_score:
@@ -414,7 +364,6 @@ def extract_via_invidious(video_id):
     if not formats:
         return None
 
-    # Clean internal keys for frontend formats array while preserving stream_map
     public_formats = []
     for fmt in formats:
         public_formats.append({
@@ -488,6 +437,60 @@ def extract_via_invidious(video_id):
         'stream_map': stream_map,
         'best_audio': best_audio
     }
+
+
+def extract_via_invidious(video_id):
+    if not video_id:
+        return None
+
+    def try_instance(inst):
+        api_url = f"{inst}/api/v1/videos/{video_id}"
+        raw = None
+        try:
+            from curl_cffi import requests as cffi_requests
+            r = cffi_requests.get(api_url, impersonate="chrome", timeout=7, verify=False)
+            if r.status_code == 200:
+                raw = r.text
+        except Exception:
+            pass
+        if not raw:
+            req = urllib.request.Request(api_url, headers={'User-Agent': DEFAULT_UA})
+            with urllib.request.urlopen(req, context=SSL_CTX, timeout=7.0) as resp:
+                raw = resp.read().decode('utf-8', errors='ignore')
+        if not raw or not raw.strip().startswith('{'):
+            return None
+        data = json.loads(raw)
+        if 'adaptiveFormats' in data or 'formatStreams' in data:
+            return inst, data
+        return None
+
+    chosen_inst = None
+    inv_data = None
+    for inst in PRIMARY_INVIDIOUS_INSTANCES:
+        try:
+            res = try_instance(inst)
+            if res:
+                chosen_inst, inv_data = res
+                break
+        except Exception:
+            continue
+
+    if not inv_data:
+        for inst in get_invidious_instances():
+            if inst in PRIMARY_INVIDIOUS_INSTANCES:
+                continue
+            try:
+                res = try_instance(inst)
+                if res:
+                    chosen_inst, inv_data = res
+                    break
+            except Exception:
+                continue
+
+    if not inv_data:
+        return None
+
+    return parse_invidious_payload(inv_data, video_id, chosen_inst)
 
 
 def extract_via_ytdlp(url, video_id=None):
@@ -1340,29 +1343,23 @@ def diag():
     probe_results = {}
     if probe_url:
         vid = extract_video_id(probe_url)
-        for name, fn in [
-            ("pytubefix_vr", lambda: extract_via_pytubefix_vr(probe_url, vid)),
-            ("invidious", lambda: extract_via_invidious(vid)),
-            ("ytdlp", lambda: extract_via_ytdlp(probe_url, vid))
-        ]:
-            t0 = time.time()
-            try:
-                r = fn()
-                probe_results[name] = {
-                    "ok": bool(r and r.get('formats')),
-                    "elapsed": round(time.time() - t0, 2),
-                    "formats": len(r.get('formats', [])) if r else 0
-                }
-            except Exception as e:
-                probe_results[name] = {
-                    "ok": False,
-                    "elapsed": round(time.time() - t0, 2),
-                    "error": str(e)[:200]
-                }
+        try:
+            from curl_cffi import requests as cffi_requests
+            r_choco = cffi_requests.get(f"https://yt.chocolatemoo53.com/api/v1/videos/{vid}", impersonate="chrome", timeout=7, verify=False)
+            probe_results["raw_choco"] = {"status": r_choco.status_code, "len": len(r_choco.text), "sample": r_choco.text[:150]}
+        except Exception as e:
+            probe_results["raw_choco"] = {"error": str(e)}
+        try:
+            from pytubefix import YouTube
+            yt = YouTube(probe_url, client="ANDROID_VR")
+            probe_results["raw_pt_vr"] = {"title": yt.title, "streams": len(yt.streams)}
+        except Exception as e:
+            probe_results["raw_pt_vr"] = {"error": str(e)}
     return jsonify({
         "status": "ok",
-        "version": "2.1.0-turbo",
-        "engines": ["pytubefix_android_vr_parallel", "invidious_companion_parallel", "ytdlp_visionos_parallel"],
+        "version": "2.2.0-turbo",
+        "ytdlp_version": yt_dlp.version.__version__,
+        "engines": ["client_assisted_cors_companion", "pytubefix_android_vr_parallel", "invidious_companion_parallel", "ytdlp_visionos_parallel"],
         "ffmpeg": get_ffmpeg(),
         "probe": probe_results
     })
@@ -1383,6 +1380,30 @@ def get_formats():
     vid_id = extract_video_id(url)
     if not vid_id:
         return jsonify({"success": False, "error": "Invalid YouTube link. Please check the URL and try again."})
+
+    # If the browser pre-fetched Invidious companion JSON via CORS (zero-datacenter-block path), parse & cache in <2ms!
+    client_inv_raw = request.form.get('client_inv') or ((request.json or {}).get('client_inv') if request.is_json else None)
+    if client_inv_raw:
+        try:
+            inv_obj = json.loads(client_inv_raw) if isinstance(client_inv_raw, str) else client_inv_raw
+            parsed = parse_invidious_payload(inv_obj, vid_id, "https://yt.chocolatemoo53.com")
+            if parsed and parsed.get('formats'):
+                save_meta_cache(vid_id, parsed)
+                return jsonify({
+                    "success": True,
+                    "video_id": vid_id,
+                    "title": parsed.get('title'),
+                    "author": parsed.get('author'),
+                    "duration": parsed.get('duration'),
+                    "duration_string": parsed.get('duration_string'),
+                    "thumbnail": parsed.get('thumbnail'),
+                    "formats": parsed.get('formats', []),
+                    "audio_formats": parsed.get('audio_formats', []),
+                    "engine": "client_cors_companion",
+                    "elapsed_ms": int((time.time() - t0) * 1000)
+                })
+        except Exception as e:
+            print(f"client_inv parse notice: {e}")
 
     try:
         meta = extract_metadata_fast(url)

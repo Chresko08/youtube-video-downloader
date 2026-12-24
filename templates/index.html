@@ -270,7 +270,35 @@
             messageBox.style.display = 'block';
         }
 
-        function getFormats() {
+        function extractVideoIdClient(url) {
+            if (!url) return null;
+            const m = url.trim().match(/(?:v=|\/videos\/|embed\/|youtu\.be\/|\/v\/|\/e\/|watch\?v=|&v=|shorts\/|live\/)([0-9A-Za-z_-]{11})/) || url.trim().match(/^([0-9A-Za-z_-]{11})$/);
+            return m ? m[1] : null;
+        }
+
+        async function fetchClientCompanionMeta(videoId) {
+            if (!videoId) return null;
+            const ctrl = new AbortController();
+            const timer = setTimeout(() => ctrl.abort(), 4500);
+            try {
+                const resp = await fetch(`https://yt.chocolatemoo53.com/api/v1/videos/${videoId}`, {
+                    signal: ctrl.signal,
+                    mode: 'cors',
+                    credentials: 'omit'
+                });
+                clearTimeout(timer);
+                if (!resp.ok) return null;
+                const data = await resp.json();
+                if (data && (data.adaptiveFormats || data.formatStreams)) {
+                    return JSON.stringify(data);
+                }
+            } catch (e) {
+                clearTimeout(timer);
+            }
+            return null;
+        }
+
+        async function getFormats() {
             const url = urlInput.value.trim();
             if (!url) {
                 showMessage('Please paste a valid YouTube video URL first.', 'error');
@@ -283,6 +311,7 @@
                 activePollTimer = null;
             }
 
+            const tStart = performance.now();
             loadingBox.style.display = 'flex';
             loadingText.textContent = 'Extracting available video & audio streams...';
             progressPanel.style.display = 'none';
@@ -290,8 +319,14 @@
             formatsContainer.style.display = 'none';
             getFormatsBtn.disabled = true;
 
+            const vidId = extractVideoIdClient(url);
+            const clientInv = await fetchClientCompanionMeta(vidId);
+
             const formData = new FormData();
             formData.append('url', url);
+            if (clientInv) {
+                formData.append('client_inv', clientInv);
+            }
 
             fetch('/get-formats', {
                 method: 'POST',
@@ -310,6 +345,9 @@
                     loadingBox.style.display = 'none';
                     getFormatsBtn.disabled = false;
                     if (data.success) {
+                        if (!data.elapsed_ms || data.elapsed_ms < 50) {
+                            data.elapsed_ms = Math.round(performance.now() - tStart);
+                        }
                         renderVideoPreview(data);
                         displayFormats(data.formats || [], data.audio_formats || []);
                     } else {
