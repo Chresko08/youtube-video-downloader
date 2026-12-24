@@ -10,6 +10,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet">
+    <script src="/static/ffmpeg/ffmpeg.js" defer></script>
 </head>
 
 <body class="dark-mode">
@@ -73,7 +74,7 @@
                 </div>
             </div>
 
-            <!-- Real-Time Download Progress Panel -->
+            <!-- Real-Time 3-Bar Linear Progress Panel -->
             <div id="progress-panel" class="progress-panel" style="display: none;">
                 <div class="phase-stepper" id="phase-stepper">
                     <div class="phase-step active" id="phase-step-1">
@@ -83,14 +84,15 @@
                     <div class="phase-connector" id="phase-conn-1"></div>
                     <div class="phase-step" id="phase-step-2">
                         <span class="phase-badge" id="phase-badge-2">2</span>
-                        <span class="phase-label">Server Muxing</span>
+                        <span class="phase-label">Mux Tracks</span>
                     </div>
                     <div class="phase-connector" id="phase-conn-2"></div>
                     <div class="phase-step" id="phase-step-3">
                         <span class="phase-badge" id="phase-badge-3">3</span>
-                        <span class="phase-label">Finalizing File</span>
+                        <span class="phase-label">Finalize File</span>
                     </div>
                 </div>
+
                 <div class="progress-header">
                     <div class="progress-stage-wrap">
                         <span class="spinner spinner-sm"></span>
@@ -102,8 +104,47 @@
                         <span id="progress-percent" class="progress-percent">0%</span>
                     </div>
                 </div>
-                <div class="progress-track">
-                    <div id="progress-fill" class="progress-fill is-active" style="width: 0%;"></div>
+
+                <!-- 3 Dedicated Linear 0-100% Progress Bars -->
+                <div class="multi-bars-stack">
+                    <div class="sub-bar-card active" id="sub-card-1">
+                        <div class="sub-bar-top">
+                            <span class="sub-bar-title">1. Download Video & Audio Streams</span>
+                            <div class="sub-bar-right">
+                                <span id="bar1-meta" class="sub-bar-meta">Waiting...</span>
+                                <span id="bar1-pct" class="sub-bar-pct">0%</span>
+                            </div>
+                        </div>
+                        <div class="progress-track">
+                            <div id="bar1-fill" class="progress-fill is-active" style="width: 0%;"></div>
+                        </div>
+                    </div>
+
+                    <div class="sub-bar-card" id="sub-card-2">
+                        <div class="sub-bar-top">
+                            <span class="sub-bar-title">2. Merge Video & Audio Tracks (FFmpeg)</span>
+                            <div class="sub-bar-right">
+                                <span id="bar2-meta" class="sub-bar-meta">Queued</span>
+                                <span id="bar2-pct" class="sub-bar-pct">0%</span>
+                            </div>
+                        </div>
+                        <div class="progress-track">
+                            <div id="bar2-fill" class="progress-fill" style="width: 0%;"></div>
+                        </div>
+                    </div>
+
+                    <div class="sub-bar-card" id="sub-card-3">
+                        <div class="sub-bar-top">
+                            <span class="sub-bar-title">3. Finalize & Save File</span>
+                            <div class="sub-bar-right">
+                                <span id="bar3-meta" class="sub-bar-meta">Queued</span>
+                                <span id="bar3-pct" class="sub-bar-pct">0%</span>
+                            </div>
+                        </div>
+                        <div class="progress-track">
+                            <div id="bar3-fill" class="progress-fill" style="width: 0%;"></div>
+                        </div>
+                    </div>
                 </div>
             </div>
 
@@ -203,7 +244,61 @@
         let activeMuxEaseTimer = null;
         let downloadStartTime = 0;
         let isDownloading = false;
-        let currentVideoMeta = { title: 'YouTube_Video', video_id: '' };
+        let currentVideoMeta = { title: 'YouTube_Video', video_id: '', duration: 0 };
+        let localFFmpegInstance = null;
+        let localFFmpegLoadPromise = null;
+
+        async function ensureLocalFFmpeg() {
+            if (localFFmpegInstance && localFFmpegInstance.loaded) return localFFmpegInstance;
+            if (localFFmpegLoadPromise) return localFFmpegLoadPromise;
+            localFFmpegLoadPromise = (async () => {
+                if (!window.FFmpegWASM || !window.FFmpegWASM.FFmpeg) {
+                    throw new Error('FFmpegWASM script not loaded');
+                }
+                const ffmpeg = new window.FFmpegWASM.FFmpeg();
+                await ffmpeg.load({
+                    coreURL: 'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/umd/ffmpeg-core.js',
+                    wasmURL: 'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/umd/ffmpeg-core.wasm'
+                });
+                localFFmpegInstance = ffmpeg;
+                return ffmpeg;
+            })().catch(err => {
+                localFFmpegLoadPromise = null;
+                throw err;
+            });
+            return localFFmpegLoadPromise;
+        }
+
+        function updateSubBar(barIndex, pct, metaText, state = 'active') {
+            const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+            const fillEl = document.getElementById(`bar${barIndex}-fill`);
+            const pctEl = document.getElementById(`bar${barIndex}-pct`);
+            const metaEl = document.getElementById(`bar${barIndex}-meta`);
+            const cardEl = document.getElementById(`sub-card-${barIndex}`);
+
+            if (fillEl) {
+                fillEl.style.width = `${clamped}%`;
+                fillEl.classList.toggle('is-active', state === 'active' && clamped < 100);
+                fillEl.classList.toggle('is-done', state === 'done' || clamped >= 100);
+            }
+            if (pctEl) {
+                pctEl.textContent = (state === 'done' || clamped >= 100) ? '100% ✓' : `${clamped}%`;
+            }
+            if (metaEl && metaText !== undefined) {
+                metaEl.textContent = metaText;
+            }
+            if (cardEl) {
+                cardEl.classList.remove('active', 'done');
+                if (state === 'done' || clamped >= 100) cardEl.classList.add('done');
+                else if (state === 'active') cardEl.classList.add('active');
+            }
+        }
+
+        function resetAllSubBars() {
+            updateSubBar(1, 0, 'Starting stream download...', 'active');
+            updateSubBar(2, 0, 'Waiting for streams...', 'idle');
+            updateSubBar(3, 0, 'Waiting for mux...', 'idle');
+        }
 
         function setPhaseStep(stepNum) {
             for (let i = 1; i <= 3; i++) {
@@ -406,6 +501,7 @@
                         resolution: `${height}p`,
                         height,
                         ext: 'mp4',
+                        raw_ext: isMp4 ? 'mp4' : 'webm',
                         filesize: clen > 0 ? clen + muxAudioSize : 0,
                         video_filesize: clen,
                         audio_filesize: muxAudioSize,
@@ -596,9 +692,12 @@
             speedEl.textContent = data.elapsed_ms ? `⚡ ${(data.elapsed_ms / 1000).toFixed(1)}s` : '';
             currentVideoMeta = {
                 title: data.title || 'YouTube_Video',
-                video_id: data.video_id || extractVideoIdClient(urlInput.value) || ''
+                video_id: data.video_id || extractVideoIdClient(urlInput.value) || '',
+                duration: parseInt(data.duration || 0, 10)
             };
             preview.style.display = 'flex';
+            // Pre-warm local in-browser FFmpeg WebAssembly engine in background so Step 2 muxing starts with 0s wait!
+            ensureLocalFFmpeg().catch(() => {});
         }
 
         function createFormatRow(fmt) {
@@ -713,8 +812,26 @@
             });
         }
 
+        function getCompanionMirrors(rawUrl) {
+            if (!rawUrl) return [];
+            const mirrors = [rawUrl];
+            try {
+                const u = new URL(rawUrl);
+                const hosts = ['yt.chocolatemoo53.com', 'yt-comp1.chocolatemoo53.com', 'yt-comp2.chocolatemoo53.com', 'yt-comp3.chocolatemoo53.com'];
+                for (const h of hosts) {
+                    if (u.hostname !== h) {
+                        const alt = new URL(rawUrl);
+                        alt.hostname = h;
+                        mirrors.push(alt.toString());
+                    }
+                }
+            } catch (e) {}
+            return mirrors;
+        }
+
         async function fetchCorsRangeStream(url, expectedSize, onChunkBytes, numChunks = 6) {
             if (!url) throw new Error('Missing stream URL');
+            const mirrors = getCompanionMirrors(url);
             const total = parseInt(expectedSize || 0, 10);
             if (!total || total <= 300000) {
                 const sep = url.includes('?') ? '&' : '?';
@@ -726,7 +843,8 @@
                 return new Blob([buf]);
             }
 
-            const chunkSize = Math.max(524288, Math.min(2621440, Math.ceil(total / numChunks)));
+            // Scale chunk size up to 8 MB for large 1080p/4K videos so we don't make 150 tiny requests
+            const chunkSize = Math.max(1048576, Math.min(8388608, Math.ceil(total / numChunks)));
             const ranges = [];
             let cur = 0;
             while (cur < total) {
@@ -741,25 +859,43 @@
             async function worker() {
                 while (nextIdx < ranges.length) {
                     const item = ranges[nextIdx++];
-                    const sep = url.includes('?') ? '&' : '?';
-                    const rangeUrl = `${url}${sep}range=${item.start}-${item.end}`;
-                    const resp = await fetch(rangeUrl, { mode: 'cors', credentials: 'omit' });
-                    if (!resp.ok) throw new Error(`Chunk HTTP ${resp.status}`);
-                    const reader = resp.body ? resp.body.getReader() : null;
-                    if (reader) {
-                        const parts = [];
-                        while (true) {
-                            const { done, value } = await reader.read();
-                            if (done) break;
-                            parts.push(value);
-                            if (onChunkBytes) onChunkBytes(value.byteLength);
+                    let success = false;
+                    let lastErr = null;
+
+                    for (let attempt = 0; attempt < mirrors.length && !success; attempt++) {
+                        const baseMirror = mirrors[attempt];
+                        const sep = baseMirror.includes('?') ? '&' : '?';
+                        const rangeUrl = `${baseMirror}${sep}range=${item.start}-${item.end}`;
+                        let bytesAddedThisAttempt = 0;
+                        try {
+                            const resp = await fetch(rangeUrl, { mode: 'cors', credentials: 'omit' });
+                            if (!resp.ok) throw new Error(`Chunk HTTP ${resp.status}`);
+                            const reader = resp.body ? resp.body.getReader() : null;
+                            if (reader) {
+                                const parts = [];
+                                while (true) {
+                                    const { done, value } = await reader.read();
+                                    if (done) break;
+                                    parts.push(value);
+                                    bytesAddedThisAttempt += value.byteLength;
+                                    if (onChunkBytes) onChunkBytes(value.byteLength);
+                                }
+                                results[item.index] = new Blob(parts);
+                            } else {
+                                const buf = await resp.arrayBuffer();
+                                bytesAddedThisAttempt += buf.byteLength;
+                                if (onChunkBytes) onChunkBytes(buf.byteLength);
+                                results[item.index] = new Blob([buf]);
+                            }
+                            success = true;
+                        } catch (err) {
+                            if (bytesAddedThisAttempt > 0 && onChunkBytes) {
+                                onChunkBytes(-bytesAddedThisAttempt);
+                            }
+                            lastErr = err;
                         }
-                        results[item.index] = new Blob(parts);
-                    } else {
-                        const buf = await resp.arrayBuffer();
-                        if (onChunkBytes) onChunkBytes(buf.byteLength);
-                        results[item.index] = new Blob([buf]);
                     }
+                    if (!success) throw (lastErr || new Error('Chunk download failed'));
                 }
             }
 
@@ -768,95 +904,201 @@
             return new Blob(results);
         }
 
+        async function muxInBrowserWasm(videoBlob, audioBlob, rawExt, durationSec, filename) {
+            setPhaseStep(2);
+            updateSubBar(1, 100, 'Streams downloaded ✓', 'done');
+            updateSubBar(2, 4, 'Loading local WebAssembly FFmpeg muxer...', 'active');
+            progressStage.textContent = 'Step 2/3: Initializing local WebAssembly FFmpeg muxer...';
+            progressSpeed.textContent = 'LOCAL RAM';
+            progressPercent.textContent = '52%';
+
+            const ffmpeg = await ensureLocalFFmpeg();
+            const vInput = `in_v.${rawExt || 'mp4'}`;
+            const aInput = 'in_a.m4a';
+            const outName = 'out_merged.mp4';
+
+            updateSubBar(2, 12, 'Staging video & audio buffers in RAM...', 'active');
+            const [vBuf, aBuf] = await Promise.all([
+                videoBlob.arrayBuffer(),
+                audioBlob ? audioBlob.arrayBuffer() : Promise.resolve(null)
+            ]);
+
+            await ffmpeg.writeFile(vInput, new Uint8Array(vBuf));
+            if (aBuf) {
+                await ffmpeg.writeFile(aInput, new Uint8Array(aBuf));
+            }
+
+            function updateBar2FromRatio(ratio, curSec) {
+                const bar2Pct = Math.max(15, Math.min(99, 15 + Math.round(ratio * 84)));
+                const metaTxt = durationSec > 0
+                    ? `Local RAM Muxing (${curSec}s / ${durationSec}s)`
+                    : `Local RAM Muxing (${bar2Pct}%)`;
+                updateSubBar(2, bar2Pct, metaTxt, 'active');
+                const overallPct = Math.min(94, 50 + Math.round(bar2Pct * 0.44));
+                progressPercent.textContent = `${overallPct}%`;
+                progressStage.textContent = `Step 2/3: ${metaTxt}...`;
+            }
+
+            const onProg = ({ progress, time }) => {
+                let ratio = 0;
+                if (durationSec > 0 && time > 0) {
+                    ratio = Math.min(0.99, (time / 1000000) / durationSec);
+                } else if (progress > 0 && progress <= 1) {
+                    ratio = Math.min(0.99, progress);
+                }
+                if (ratio > 0) {
+                    const curSec = time > 0 ? Math.round(time / 1000000) : Math.round(ratio * durationSec);
+                    updateBar2FromRatio(ratio, curSec);
+                }
+            };
+
+            const onLog = ({ message }) => {
+                if (!message || durationSec <= 0) return;
+                const m = message.match(/time=(\d+):(\d+):(\d+(?:\.\d+)?)/);
+                if (m) {
+                    const sec = parseInt(m[1], 10) * 3600 + parseInt(m[2], 10) * 60 + parseFloat(m[3]);
+                    const ratio = Math.min(0.99, sec / durationSec);
+                    updateBar2FromRatio(ratio, Math.round(sec));
+                }
+            };
+
+            ffmpeg.on('progress', onProg);
+            ffmpeg.on('log', onLog);
+            try {
+                const args = aBuf
+                    ? ['-i', vInput, '-i', aInput, '-c:v', 'copy', '-c:a', 'copy', outName]
+                    : ['-i', vInput, '-c', 'copy', outName];
+                const ret = await ffmpeg.exec(args);
+                if (ret !== 0) {
+                    throw new Error(`WASM FFmpeg exited with code ${ret}`);
+                }
+                updateSubBar(2, 100, 'Tracks merged in RAM ✓', 'done');
+
+                // Step 3: Finalize & Save File (0% -> 100%)
+                setPhaseStep(3);
+                updateSubBar(3, 35, 'Building final MP4 file...', 'active');
+                progressStage.textContent = 'Step 3/3: Finalizing MP4 file for save...';
+                progressPercent.textContent = '97%';
+
+                const outData = await ffmpeg.readFile(outName);
+                const outBlob = new Blob([outData.buffer], { type: 'video/mp4' });
+                const blobUrl = URL.createObjectURL(outBlob);
+
+                updateSubBar(3, 100, 'Saved to device ✓', 'done');
+                progressPercent.textContent = '100%';
+                return { download_url: blobUrl, filename };
+            } finally {
+                ffmpeg.off('progress', onProg);
+                ffmpeg.off('log', onLog);
+                try { await ffmpeg.deleteFile(vInput); } catch (e) {}
+                try { if (aBuf) await ffmpeg.deleteFile(aInput); } catch (e) {}
+                try { await ffmpeg.deleteFile(outName); } catch (e) {}
+            }
+        }
+
         function runMuxWithProgress(muxForm, expectedTotalBytes, fallbackFilename) {
             return new Promise((resolve, reject) => {
+                const muxId = 'mux_' + Math.random().toString(36).slice(2, 10);
+                muxForm.append('mux_id', muxId);
+                muxForm.append('duration', String(currentVideoMeta.duration || 0));
+
                 const xhr = new XMLHttpRequest();
                 xhr.open('POST', '/api/mux?binary=1', true);
                 xhr.responseType = 'blob';
 
                 const uploadStart = performance.now();
-                let muxProcessingStart = 0;
+                let serverMuxPollTimer = null;
 
-                // Phase 2a: Uploading raw streams to server muxer (55% -> 76%)
+                // Bar 2 (0% -> 50%): Uploading streams to server muxer
                 xhr.upload.onprogress = (e) => {
                     setPhaseStep(2);
                     const loaded = e.loaded || 0;
                     const total = e.total || expectedTotalBytes || loaded || 1;
                     const ratio = Math.min(1, loaded / total);
-                    const pct = Math.min(76, 55 + Math.round(ratio * 21));
+                    const bar2Pct = Math.min(50, Math.round(ratio * 50));
+                    const overallPct = Math.min(72, 50 + Math.round(ratio * 22));
                     const elapsed = Math.max(0.1, (performance.now() - uploadStart) / 1000);
                     const mbps = ((loaded / (1024 * 1024)) / elapsed).toFixed(1);
                     const mbCur = (loaded / (1024 * 1024)).toFixed(1);
                     const mbTot = (total / (1024 * 1024)).toFixed(1);
 
-                    progressFill.style.width = `${pct}%`;
-                    progressPercent.textContent = `${pct}%`;
+                    updateSubBar(2, bar2Pct, `Uploading (${mbCur} / ${mbTot} MB • ${mbps} MB/s)`, 'active');
+                    progressPercent.textContent = `${overallPct}%`;
                     progressSpeed.textContent = `${mbps} MB/s`;
-                    progressStage.textContent = `Step 2/3: Uploading streams to muxer (${mbCur} / ${mbTot} MB)...`;
+                    progressStage.textContent = `Step 2/3: Uploading streams to server muxer (${mbCur} / ${mbTot} MB)...`;
                 };
 
-                // Phase 2b: Upload finished -> FFmpeg is actively muxing on server (76% -> 86%)
+                // Bar 2 (50% -> 100%): Poll real-time server FFmpeg -progress pipe:1
                 xhr.upload.onload = () => {
                     setPhaseStep(2);
-                    muxProcessingStart = performance.now();
-                    let currentPct = 76;
-                    progressFill.style.width = '76%';
-                    progressPercent.textContent = '76%';
-                    progressSpeed.textContent = 'FFmpeg';
-                    progressStage.textContent = 'Step 2/3: Merging video & audio tracks on server (0.1s)...';
+                    let fallbackPct = 52;
+                    updateSubBar(2, 52, 'Server FFmpeg merging tracks...', 'active');
+                    progressSpeed.textContent = 'MUXING';
+                    progressStage.textContent = 'Step 2/3: Server FFmpeg merging video & audio tracks...';
 
-                    if (activeMuxEaseTimer) clearInterval(activeMuxEaseTimer);
-                    activeMuxEaseTimer = setInterval(() => {
-                        const muxSec = ((performance.now() - muxProcessingStart) / 1000).toFixed(1);
-                        if (currentPct < 86) {
-                            currentPct = Math.min(86, currentPct + 0.4);
-                        }
-                        const dispPct = Math.round(currentPct);
-                        progressFill.style.width = `${dispPct}%`;
-                        progressPercent.textContent = `${dispPct}%`;
-                        progressSpeed.textContent = 'MUXING';
-                        progressStage.textContent = `Step 2/3: Merging video & audio tracks on server (${muxSec}s)...`;
-                    }, 120);
+                    if (serverMuxPollTimer) clearInterval(serverMuxPollTimer);
+                    serverMuxPollTimer = setInterval(async () => {
+                        try {
+                            const r = await fetch(`/progress/${muxId}`);
+                            if (r.ok) {
+                                const st = await r.json();
+                                if (st && st.progress) {
+                                    const realBar2 = Math.min(99, 50 + Math.round(st.progress * 0.5));
+                                    fallbackPct = Math.max(fallbackPct, realBar2);
+                                    updateSubBar(2, fallbackPct, st.stage || 'Server FFmpeg merging...', 'active');
+                                    const overallPct = Math.min(89, 50 + Math.round(fallbackPct * 0.39));
+                                    progressPercent.textContent = `${overallPct}%`;
+                                    if (st.stage) progressStage.textContent = `Step 2/3: ${st.stage}`;
+                                    return;
+                                }
+                            }
+                        } catch (e) {}
+                        if (fallbackPct < 95) fallbackPct = Math.min(95, fallbackPct + 1);
+                        updateSubBar(2, fallbackPct, 'Server FFmpeg merging tracks...', 'active');
+                    }, 300);
                 };
 
-                // Phase 3: Receiving merged file back from server (86% -> 100%)
+                // Bar 3 (0% -> 100%): Receiving merged file back from server
                 let dlStart = 0;
                 xhr.onprogress = (e) => {
-                    if (activeMuxEaseTimer) {
-                        clearInterval(activeMuxEaseTimer);
-                        activeMuxEaseTimer = null;
+                    if (serverMuxPollTimer) {
+                        clearInterval(serverMuxPollTimer);
+                        serverMuxPollTimer = null;
                     }
                     if (!dlStart) dlStart = performance.now();
                     setPhaseStep(3);
+                    updateSubBar(2, 100, 'Server mux complete ✓', 'done');
 
                     const hdrSize = parseInt(xhr.getResponseHeader('X-File-Size') || xhr.getResponseHeader('Content-Length') || 0, 10);
                     const total = (e.lengthComputable && e.total > 0) ? e.total : (hdrSize || expectedTotalBytes || 0);
                     const loaded = e.loaded || 0;
                     const ratio = total > 0 ? Math.min(1, loaded / total) : 0.5;
-                    const pct = Math.min(99, 86 + Math.round(ratio * 13));
+                    const bar3Pct = Math.min(99, Math.max(5, Math.round(ratio * 100)));
+                    const overallPct = Math.min(99, 90 + Math.round(ratio * 9));
                     const elapsed = Math.max(0.08, (performance.now() - dlStart) / 1000);
                     const mbps = ((loaded / (1024 * 1024)) / elapsed).toFixed(1);
                     const mbCur = (loaded / (1024 * 1024)).toFixed(1);
                     const mbTot = total > 0 ? (total / (1024 * 1024)).toFixed(1) : '';
 
-                    progressFill.style.width = `${pct}%`;
-                    progressPercent.textContent = `${pct}%`;
+                    updateSubBar(3, bar3Pct, mbTot ? `${mbCur} / ${mbTot} MB • ${mbps} MB/s` : `${mbCur} MB • ${mbps} MB/s`, 'active');
+                    progressPercent.textContent = `${overallPct}%`;
                     progressSpeed.textContent = `${mbps} MB/s`;
                     progressStage.textContent = mbTot
-                        ? `Step 3/3: Finalizing & receiving merged file (${mbCur} / ${mbTot} MB)...`
-                        : `Step 3/3: Finalizing & receiving merged file (${mbCur} MB)...`;
+                        ? `Step 3/3: Receiving merged file (${mbCur} / ${mbTot} MB)...`
+                        : `Step 3/3: Receiving merged file (${mbCur} MB)...`;
                 };
 
                 xhr.onload = () => {
-                    if (activeMuxEaseTimer) {
-                        clearInterval(activeMuxEaseTimer);
-                        activeMuxEaseTimer = null;
+                    if (serverMuxPollTimer) {
+                        clearInterval(serverMuxPollTimer);
+                        serverMuxPollTimer = null;
                     }
                     if (xhr.status >= 200 && xhr.status < 300) {
                         const fnHdr = xhr.getResponseHeader('X-Filename');
                         const filename = fnHdr ? decodeURIComponent(fnHdr) : fallbackFilename;
                         const blobUrl = URL.createObjectURL(xhr.response);
-                        progressFill.style.width = '100%';
+                        updateSubBar(2, 100, 'Server mux complete ✓', 'done');
+                        updateSubBar(3, 100, 'Saved to device ✓', 'done');
                         progressPercent.textContent = '100%';
                         resolve({ download_url: blobUrl, filename });
                     } else {
@@ -865,9 +1107,9 @@
                 };
 
                 xhr.onerror = () => {
-                    if (activeMuxEaseTimer) {
-                        clearInterval(activeMuxEaseTimer);
-                        activeMuxEaseTimer = null;
+                    if (serverMuxPollTimer) {
+                        clearInterval(serverMuxPollTimer);
+                        serverMuxPollTimer = null;
                     }
                     reject(new Error('Network error during server muxing'));
                 };
@@ -888,32 +1130,34 @@
             let downloadedBytes = 0;
 
             setPhaseStep(1);
+            resetAllSubBars();
 
             function onBytes(n) {
-                downloadedBytes += n;
+                downloadedBytes = Math.max(0, downloadedBytes + n);
                 const elapsedSec = Math.max(0.1, (performance.now() - tStart) / 1000);
                 const mbps = ((downloadedBytes / (1024 * 1024)) / elapsedSec).toFixed(1);
-                // For M4A (no server mux needed), Phase 1 goes 4% -> 95%. For Video/MP3, Phase 1 goes 4% -> 55%.
-                const maxPhase1 = isAudioM4a ? 95 : 55;
-                const spanPhase1 = maxPhase1 - 4;
-                const pct = totalBytes > 0 ? Math.min(maxPhase1, 4 + Math.round((downloadedBytes / totalBytes) * spanPhase1)) : 35;
+                const ratio = totalBytes > 0 ? Math.min(1, downloadedBytes / totalBytes) : 0.5;
+                const bar1Pct = Math.min(99, Math.max(1, Math.round(ratio * 100)));
+                const overallPct = isAudioM4a ? bar1Pct : Math.min(50, Math.max(2, Math.round(ratio * 50)));
                 const mbCur = (downloadedBytes / (1024 * 1024)).toFixed(1);
                 const mbTot = (totalBytes / (1024 * 1024)).toFixed(1);
 
-                progressFill.style.width = `${pct}%`;
-                progressPercent.textContent = `${pct}%`;
+                updateSubBar(1, bar1Pct, totalBytes > 0 ? `${mbCur} / ${mbTot} MB • ${mbps} MB/s` : `${mbCur} MB • ${mbps} MB/s`, 'active');
+                progressPercent.textContent = `${overallPct}%`;
                 progressSpeed.textContent = `${mbps} MB/s`;
                 progressStage.textContent = totalBytes > 0
-                    ? `Step 1/3: Fetching ${label} streams (${mbCur} / ${mbTot} MB)...`
-                    : `Step 1/3: Fetching ${label} streams (${mbCur} MB)...`;
+                    ? `Step 1/3: Downloading ${label} streams (${mbCur} / ${mbTot} MB)...`
+                    : `Step 1/3: Downloading ${label} streams (${mbCur} MB)...`;
             }
 
             if (isAudioM4a) {
                 const audioBlob = await fetchCorsRangeStream(fmt.cors_audio_url, vSize, onBytes, 4);
+                updateSubBar(1, 100, 'Audio stream downloaded ✓', 'done');
+                updateSubBar(2, 100, 'Direct M4A (no mux needed) ✓', 'done');
                 setPhaseStep(3);
+                updateSubBar(3, 100, 'Saved to device ✓', 'done');
                 const safeName = `${currentVideoMeta.title.replace(/[\\/*?:"<>|]+/g, '').trim()}_${currentVideoMeta.video_id}.m4a`;
                 const blobUrl = URL.createObjectURL(new Blob([audioBlob], { type: 'audio/mp4' }));
-                progressFill.style.width = '100%';
                 progressPercent.textContent = '100%';
                 setDownloadButtonsDisabled(false);
                 renderDownloadSuccess({ download_url: blobUrl, filename: safeName });
@@ -922,6 +1166,7 @@
 
             if (isAudioMp3) {
                 const audioBlob = await fetchCorsRangeStream(fmt.cors_audio_url, vSize, onBytes, 4);
+                updateSubBar(1, 100, 'Audio stream downloaded ✓', 'done');
                 const muxForm = new FormData();
                 muxForm.append('mode', 'audio_mp3');
                 muxForm.append('title', currentVideoMeta.title);
@@ -935,26 +1180,42 @@
                 return;
             }
 
-            // Phase 1: Video + Audio parallel download
+            // Phase 1 (Bar 1: 0% -> 100%): Video + Audio parallel download
             const tasks = [fetchCorsRangeStream(fmt.cors_video_url, vSize, onBytes, 6)];
             if (fmt.cors_audio_url) {
                 tasks.push(fetchCorsRangeStream(fmt.cors_audio_url, aSize, onBytes, 4));
             }
             const [videoBlob, audioBlob] = await Promise.all(tasks);
+            updateSubBar(1, 100, 'Video & audio streams downloaded ✓', 'done');
 
-            // Phase 2 & 3: Upload to muxer -> FFmpeg server mux -> Receive merged MP4
+            const combinedSize = videoBlob.size + (audioBlob ? audioBlob.size : 0);
+            const fallbackFn = `${currentVideoMeta.title.replace(/[\\/*?:"<>|]+/g, '').trim()}_${fmt.resolution || 'HD'}_${currentVideoMeta.video_id}.mp4`;
+            const rawExt = fmt.raw_ext || 'mp4';
+
+            // Phase 2 & 3: Try Instant In-Browser WebAssembly FFmpeg Muxer first (0 MB upload/download to Render!)
+            if (combinedSize <= 600 * 1024 * 1024) {
+                try {
+                    const wasmRes = await muxInBrowserWasm(videoBlob, audioBlob, rawExt, currentVideoMeta.duration || 0, fallbackFn);
+                    setDownloadButtonsDisabled(false);
+                    renderDownloadSuccess(wasmRes);
+                    return;
+                } catch (wasmErr) {
+                    console.warn('In-browser WASM mux fallback to server /api/mux:', wasmErr);
+                }
+            }
+
+            // Server /api/mux fallback with real-time FFmpeg -progress polling
             const muxForm = new FormData();
             muxForm.append('mode', 'video');
+            muxForm.append('raw_ext', rawExt);
             muxForm.append('title', currentVideoMeta.title);
             muxForm.append('video_id', currentVideoMeta.video_id);
             muxForm.append('resolution', fmt.resolution || 'HD');
-            muxForm.append('video', videoBlob, 'video.mp4');
+            muxForm.append('video', videoBlob, `video.${rawExt}`);
             if (audioBlob) {
                 muxForm.append('audio', audioBlob, 'audio.m4a');
             }
 
-            const combinedSize = videoBlob.size + (audioBlob ? audioBlob.size : 0);
-            const fallbackFn = `${currentVideoMeta.title}_${fmt.resolution || 'HD'}_${currentVideoMeta.video_id}.mp4`;
             const res = await runMuxWithProgress(muxForm, combinedSize, fallbackFn);
             setDownloadButtonsDisabled(false);
             renderDownloadSuccess(res);
@@ -977,9 +1238,9 @@
             loadingBox.style.display = 'none';
 
             setPhaseStep(1);
+            resetAllSubBars();
             startElapsedTicker();
-            progressFill.style.width = '4%';
-            progressPercent.textContent = '4%';
+            progressPercent.textContent = '2%';
             progressSpeed.textContent = '';
             progressStage.textContent = `Step 1/3: Starting ${label} turbo download...`;
             progressPanel.style.display = 'block';
@@ -1021,15 +1282,20 @@
                             if (!st.success) return;
 
                             const pct = Math.max(4, Math.min(100, st.progress || 0));
-                            progressFill.style.width = `${pct}%`;
                             progressPercent.textContent = `${pct}%`;
                             if (st.status === 'merging') {
                                 setPhaseStep(2);
+                                updateSubBar(1, 100, 'Streams downloaded ✓', 'done');
+                                updateSubBar(2, pct, st.stage || 'Merging tracks...', 'active');
                                 progressSpeed.textContent = 'MUXING';
                             } else if (st.status === 'completed') {
                                 setPhaseStep(3);
+                                updateSubBar(1, 100, 'Streams downloaded ✓', 'done');
+                                updateSubBar(2, 100, 'Merged ✓', 'done');
+                                updateSubBar(3, 100, 'Ready ✓', 'done');
                             } else {
                                 setPhaseStep(1);
+                                updateSubBar(1, pct, st.stage || 'Downloading...', 'active');
                                 if (st.speed_bps && st.speed_bps > 0) {
                                     const mbps = (st.speed_bps / (1024 * 1024)).toFixed(1);
                                     progressSpeed.textContent = `${mbps} MB/s`;

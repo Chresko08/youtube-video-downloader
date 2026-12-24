@@ -424,6 +424,7 @@ def parse_invidious_payload(inv_data, video_id, chosen_inst="https://yt.chocolat
             'resolution': fmt['resolution'],
             'height': fmt['height'],
             'ext': 'mp4',
+            'raw_ext': fmt.get('raw_ext', 'mp4'),
             'filesize': fmt['filesize'],
             'video_filesize': fmt['video_filesize'],
             'audio_filesize': cors_audio_size,
@@ -1386,7 +1387,7 @@ def execute_download_job(job_id, url, format_id):
                     progress=94,
                     stage="Instant-muxing video & audio streams..."
                 )
-                # Fast stream-copy mux (0.2s) when audio is M4A/AAC; fallback to AAC encode only if needed
+                # Fast single-pass stream-copy mux (no -movflags +faststart second-pass rewrite overhead!)
                 audio_codec = 'copy' if best_audio.get('is_m4a', True) else 'aac'
                 cmd = [
                     ffmpeg_exe, '-y',
@@ -1394,22 +1395,19 @@ def execute_download_job(job_id, url, format_id):
                     '-i', a_temp,
                     '-c:v', 'copy',
                     '-c:a', audio_codec,
-                    '-movflags', '+faststart',
                     out_file
                 ]
-                proc = subprocess.run(cmd, capture_output=True, timeout=120)
+                proc = subprocess.run(cmd, capture_output=True, timeout=180)
                 if proc.returncode != 0:
-                    # Fallback with AAC transcode if container complained about stream copy
                     cmd_fb = [
                         ffmpeg_exe, '-y',
                         '-i', v_temp,
                         '-i', a_temp,
                         '-c:v', 'copy',
                         '-c:a', 'aac',
-                        '-movflags', '+faststart',
                         out_file
                     ]
-                    proc2 = subprocess.run(cmd_fb, capture_output=True, timeout=120)
+                    proc2 = subprocess.run(cmd_fb, capture_output=True, timeout=180)
                     if proc2.returncode != 0:
                         raise Exception(f"FFmpeg merge error: {proc2.stderr.decode('utf-8', errors='ignore')[:200]}")
             else:
@@ -1502,7 +1500,7 @@ def diag():
             probe_results["raw_vr_status"] = {"error": str(e)}
     return jsonify({
         "status": "ok",
-        "version": "2.6.0-turbo",
+        "version": "2.7.0-turbo",
         "ytdlp_version": yt_dlp.version.__version__,
         "engines": ["browser_cors_parallel_range", "proxy_pool_invidious_companion", "innertube_android_vr_direct"],
         "ffmpeg": get_ffmpeg(),
@@ -1633,11 +1631,44 @@ def download_video():
     return jsonify({"success": False, "error": "Download failed unexpectedly."})
 
 
+def _run_ffmpeg_with_progress(cmd, mux_id=None, duration_sec=0.0, timeout_sec=180):
+    """Run FFmpeg with -progress pipe:1 and update job state linearly (0..100%) based on out_time_us."""
+    if not mux_id or duration_sec <= 0:
+        proc = subprocess.run(cmd, capture_output=True, timeout=timeout_sec)
+        return proc.returncode, proc.stderr.decode('utf-8', errors='ignore')
+
+    prog_cmd = cmd[:-1] + ['-progress', 'pipe:1', '-nostats', cmd[-1]]
+    proc = subprocess.Popen(prog_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
+    dur_us = float(duration_sec) * 1_000_000.0
+    try:
+        for line in proc.stdout:
+            line = line.strip()
+            if line.startswith('out_time_us='):
+                val_str = line.split('=', 1)[1].strip()
+                if val_str.lstrip('-').isdigit():
+                    us = max(0, int(val_str))
+                    pct = min(99, max(1, int((us / dur_us) * 100)))
+                    cur_s = int(us / 1_000_000)
+                    tot_s = int(duration_sec)
+                    update_job_state(
+                        mux_id,
+                        status="merging",
+                        progress=pct,
+                        stage=f"FFmpeg muxing tracks ({cur_s}s / {tot_s}s)..."
+                    )
+        proc.wait(timeout=timeout_sec)
+    except Exception as e:
+        proc.kill()
+        return 1, str(e)
+    stderr_txt = proc.stderr.read() if proc.stderr else ""
+    return proc.returncode, stderr_txt
+
+
 @app.route('/api/mux', methods=['POST'])
 def mux_uploaded_streams():
     """
-    Fast stream-copy mux endpoint for browser-downloaded CORS video & audio blobs.
-    Completes in ~0.2s using FFmpeg -c copy without any datacenter IP requests.
+    Fast single-pass stream-copy mux endpoint for browser-downloaded CORS video & audio blobs.
+    Supports real-time FFmpeg -progress tracking via mux_id and single-pass MP4 muxing (no 2nd-pass rewrite delay).
     """
     cleanup_downloads()
     ffmpeg_exe = get_ffmpeg()
@@ -1645,17 +1676,25 @@ def mux_uploaded_streams():
     video_id = request.form.get('video_id') or str(int(time.time()))
     resolution = (request.form.get('resolution') or 'HD').replace(' ', '_')
     mode = request.form.get('mode') or 'video'
+    raw_ext = (request.form.get('raw_ext') or 'mp4').strip().lstrip('.')
+    if raw_ext not in ('mp4', 'webm', 'mkv'):
+        raw_ext = 'mp4'
+    mux_id = request.form.get('mux_id') or uuid.uuid4().hex[:10]
+    try:
+        duration_sec = float(request.form.get('duration') or 0)
+    except Exception:
+        duration_sec = 0.0
 
     safe_title = sanitize_filename(title, f"video_{video_id}")
-    job_id = uuid.uuid4().hex[:10]
 
     v_file = request.files.get('video')
     a_file = request.files.get('audio')
 
-    v_temp = os.path.join(DOWNLOADS_DIR, f"mux_v_{job_id}.mp4")
-    a_temp = os.path.join(DOWNLOADS_DIR, f"mux_a_{job_id}.m4a")
+    v_temp = os.path.join(DOWNLOADS_DIR, f"mux_v_{mux_id}.{raw_ext}")
+    a_temp = os.path.join(DOWNLOADS_DIR, f"mux_a_{mux_id}.m4a")
 
     try:
+        update_job_state(mux_id, status="merging", progress=5, stage="Starting FFmpeg track merge...")
         if mode == 'audio_mp3':
             if not a_file:
                 return jsonify({"success": False, "error": "Missing audio stream."}), 400
@@ -1663,32 +1702,30 @@ def mux_uploaded_streams():
             out_filename = f"{safe_title}_{video_id}.mp3"
             out_file = os.path.join(DOWNLOADS_DIR, out_filename)
             cmd = [ffmpeg_exe, '-y', '-i', a_temp, '-vn', '-c:a', 'libmp3lame', '-q:a', '2', '-threads', '0', out_file]
-            proc = subprocess.run(cmd, capture_output=True, timeout=90)
-            if proc.returncode != 0:
-                raise Exception(f"MP3 mux failed: {proc.stderr.decode('utf-8', errors='ignore')[:180]}")
-            return jsonify({
-                "success": True,
-                "filename": out_filename,
-                "download_url": f"/files/{quote(out_filename)}"
-            })
-
-        if not v_file:
-            return jsonify({"success": False, "error": "Missing video stream."}), 400
-        v_file.save(v_temp)
-        out_filename = f"{safe_title}_{resolution}_{video_id}.mp4"
-        out_file = os.path.join(DOWNLOADS_DIR, out_filename)
-
-        if a_file:
-            a_file.save(a_temp)
-            cmd = [ffmpeg_exe, '-y', '-i', v_temp, '-i', a_temp, '-c:v', 'copy', '-c:a', 'copy', '-movflags', '+faststart', out_file]
-            proc = subprocess.run(cmd, capture_output=True, timeout=90)
-            if proc.returncode != 0:
-                cmd_fb = [ffmpeg_exe, '-y', '-i', v_temp, '-i', a_temp, '-c:v', 'copy', '-c:a', 'aac', '-movflags', '+faststart', out_file]
-                proc2 = subprocess.run(cmd_fb, capture_output=True, timeout=90)
-                if proc2.returncode != 0:
-                    raise Exception(f"FFmpeg mux error: {proc2.stderr.decode('utf-8', errors='ignore')[:180]}")
+            rc, err_txt = _run_ffmpeg_with_progress(cmd, mux_id, duration_sec, 180)
+            if rc != 0:
+                raise Exception(f"MP3 mux failed: {err_txt[:180]}")
         else:
-            os.replace(v_temp, out_file)
+            if not v_file:
+                return jsonify({"success": False, "error": "Missing video stream."}), 400
+            v_file.save(v_temp)
+            out_filename = f"{safe_title}_{resolution}_{video_id}.mp4"
+            out_file = os.path.join(DOWNLOADS_DIR, out_filename)
+
+            if a_file:
+                a_file.save(a_temp)
+                # Single-pass stream copy (-c:v copy -c:a copy without -movflags +faststart 2nd pass rewrite!)
+                cmd = [ffmpeg_exe, '-y', '-i', v_temp, '-i', a_temp, '-c:v', 'copy', '-c:a', 'copy', out_file]
+                rc, err_txt = _run_ffmpeg_with_progress(cmd, mux_id, duration_sec, 180)
+                if rc != 0:
+                    cmd_fb = [ffmpeg_exe, '-y', '-i', v_temp, '-i', a_temp, '-c:v', 'copy', '-c:a', 'aac', out_file]
+                    rc2, err_txt2 = _run_ffmpeg_with_progress(cmd_fb, mux_id, duration_sec, 180)
+                    if rc2 != 0:
+                        raise Exception(f"FFmpeg mux error: {err_txt2[:180]}")
+            else:
+                os.replace(v_temp, out_file)
+
+        update_job_state(mux_id, status="completed", progress=100, stage="Muxing complete!")
 
         if request.args.get('binary') == '1':
             final_size = os.path.getsize(out_file) if os.path.exists(out_file) else 0
