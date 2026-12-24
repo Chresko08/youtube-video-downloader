@@ -649,7 +649,9 @@
             if (!url) throw new Error('Missing stream URL');
             const total = parseInt(expectedSize || 0, 10);
             if (!total || total <= 300000) {
-                const r = await fetch(url, { mode: 'cors', credentials: 'omit' });
+                const sep = url.includes('?') ? '&' : '?';
+                const rUrl = total > 0 ? `${url}${sep}range=0-${total - 1}` : `${url}${sep}range=0-10485759`;
+                const r = await fetch(rUrl, { mode: 'cors', credentials: 'omit' });
                 if (!r.ok) throw new Error(`Stream HTTP ${r.status}`);
                 const buf = await r.arrayBuffer();
                 if (onChunkBytes) onChunkBytes(buf.byteLength);

@@ -1119,9 +1119,11 @@ def download_stream_parallel(candidates, expected_size, target_path, progress_cb
         last_err = None
         for attempt in range(3):
             try:
+                sep = '&' if '?' in working_url else '?'
+                ranged_url = f"{working_url}{sep}range={s}-{e}"
                 r = cffi_requests.get(
-                    working_url,
-                    headers={'User-Agent': DEFAULT_UA, 'Range': f'bytes={s}-{e}'},
+                    ranged_url,
+                    headers={'User-Agent': DEFAULT_UA},
                     proxies=proxies_dict,
                     impersonate="chrome",
                     timeout=30,
