@@ -516,33 +516,24 @@ def extract_via_invidious(video_id):
     inv_data = None
     used_proxy = None
 
-    # 1. Try direct first (fast on non-blocked IPs)
-    for inst in PRIMARY_INVIDIOUS_INSTANCES:
-        try:
-            res = try_instance(inst, None)
-            if res:
-                chosen_inst, inv_data, used_proxy = res
-                break
-        except Exception:
-            continue
-
-    # 2. If direct returned 403 (datacenter IP like Render), race top candidate HTTP proxies concurrently!
-    if not inv_data:
-        inst = PRIMARY_INVIDIOUS_INSTANCES[0]
-        cand_proxies = get_candidate_proxies()[:18]
-        with ThreadPoolExecutor(max_workers=min(12, max(1, len(cand_proxies)))) as pool:
-            futs = {pool.submit(try_instance, inst, p): p for p in cand_proxies}
+    # 1. Race direct + top cached/seed proxies immediately without waiting on slow threads!
+    inst = PRIMARY_INVIDIOUS_INSTANCES[0]
+    cand_proxies = [None] + get_candidate_proxies()[:16]
+    pool = ThreadPoolExecutor(max_workers=min(12, len(cand_proxies)))
+    try:
+        futs = {pool.submit(try_instance, inst, p): p for p in cand_proxies}
+        for fut in as_completed(futs, timeout=9):
             try:
-                for fut in as_completed(futs, timeout=8):
-                    try:
-                        res = fut.result()
-                        if res:
-                            chosen_inst, inv_data, used_proxy = res
-                            break
-                    except Exception:
-                        pass
+                res = fut.result()
+                if res:
+                    chosen_inst, inv_data, used_proxy = res
+                    break
             except Exception:
                 pass
+    except Exception:
+        pass
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
     if not inv_data:
         return None
