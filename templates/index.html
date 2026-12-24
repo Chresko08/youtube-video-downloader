@@ -277,10 +277,138 @@
             return m ? m[1] : null;
         }
 
+        function toCompanionUrl(rawUrl) {
+            if (!rawUrl) return null;
+            try {
+                const u = new URL(rawUrl);
+                const issuer = u.searchParams.get('issuer') || 'yt-comp1.chocolatemoo53.com';
+                u.hostname = issuer;
+                return u.toString();
+            } catch (e) {
+                return rawUrl;
+            }
+        }
+
+        function parseCompanionDataInBrowser(invData, vidId, elapsedMs) {
+            if (!invData || (!invData.adaptiveFormats && !invData.formatStreams)) return null;
+            const adaptive = invData.adaptiveFormats || [];
+            const duration = parseInt(invData.lengthSeconds || 0, 10);
+            const h = Math.floor(duration / 3600);
+            const m = Math.floor((duration % 3600) / 60);
+            const s = duration % 60;
+            const durStr = duration > 0 ? (h > 0 ? `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}` : `${m}:${String(s).padStart(2, '0')}`) : '';
+
+            const audioStreams = [];
+            for (const f of adaptive) {
+                const mime = f.type || '';
+                if (mime.includes('audio') && f.url) {
+                    const itag = String(f.itag || '');
+                    const clen = parseInt(f.clen || 0, 10) || (f.bitrate && duration ? Math.round(duration * parseInt(f.bitrate, 10) / 8) : 0);
+                    const isM4a = mime.includes('mp4') || itag === '140' || itag === '139';
+                    audioStreams.push({
+                        itag,
+                        url: toCompanionUrl(f.url),
+                        filesize: clen,
+                        isM4a,
+                        bitrate: parseInt(f.bitrate || 128000, 10)
+                    });
+                }
+            }
+            audioStreams.sort((a, b) => (b.isM4a - a.isM4a) || (b.bitrate - a.bitrate));
+            const bestAudio = audioStreams[0] || null;
+            const m4aList = audioStreams.filter(a => a.isM4a);
+            const fastMuxAudio = m4aList.length > 0 ? m4aList.reduce((min, cur) => (cur.filesize > 0 && cur.filesize < min.filesize ? cur : min), m4aList[0]) : bestAudio;
+            const muxAudioSize = fastMuxAudio ? fastMuxAudio.filesize : 0;
+
+            const byRes = {};
+            for (const f of adaptive) {
+                const mime = f.type || '';
+                const res = f.resolution || f.qualityLabel || '';
+                const mRes = String(res).match(/^(\d{3,4})p/);
+                if (mime.includes('video') && mRes && f.url) {
+                    const height = parseInt(mRes[1], 10);
+                    const itag = String(f.itag || `${height}p`);
+                    const clen = parseInt(f.clen || 0, 10) || (f.bitrate && duration ? Math.round(duration * parseInt(f.bitrate, 10) / 8) : 0);
+                    const fps = parseInt(f.fps || 30, 10);
+                    const isAvc1 = mime.includes('avc1') || ['160', '133', '134', '135', '136', '298', '137', '299'].includes(itag);
+                    const isMp4 = mime.includes('mp4');
+                    const fpsTag = fps > 30 ? ` ${fps}fps` : '';
+                    const badge = height >= 2160 ? `4K UHD${fpsTag}` : height >= 1440 ? `2K QHD${fpsTag}` : height >= 1080 ? `Full HD${fpsTag}` : height >= 720 ? `HD${fpsTag}` : `SD${fpsTag}`;
+
+                    const entry = {
+                        format_id: itag,
+                        resolution: `${height}p`,
+                        height,
+                        ext: 'mp4',
+                        filesize: clen > 0 ? clen + muxAudioSize : 0,
+                        video_filesize: clen,
+                        audio_filesize: muxAudioSize,
+                        fps,
+                        badge,
+                        note: badge,
+                        type: 'video',
+                        isAvc1,
+                        isMp4,
+                        cors_video_url: toCompanionUrl(f.url),
+                        cors_audio_url: fastMuxAudio ? fastMuxAudio.url : null
+                    };
+                    const prev = byRes[height];
+                    if (!prev) {
+                        byRes[height] = entry;
+                    } else {
+                        const scoreNew = (isAvc1 ? 2 : isMp4 ? 1 : 0) * 1e12 + fps * 1e9 + clen;
+                        const scoreOld = (prev.isAvc1 ? 2 : prev.isMp4 ? 1 : 0) * 1e12 + prev.fps * 1e9 + prev.video_filesize;
+                        if (scoreNew > scoreOld) byRes[height] = entry;
+                    }
+                }
+            }
+
+            const formats = Object.values(byRes).sort((a, b) => b.height - a.height);
+            if (formats.length === 0) return null;
+
+            const audioFormats = bestAudio ? [
+                {
+                    format_id: 'audio_mp3',
+                    resolution: 'MP3 Audio',
+                    ext: 'mp3',
+                    filesize: bestAudio.filesize,
+                    video_filesize: bestAudio.filesize,
+                    badge: '192 kbps',
+                    note: 'Universal MP3 Audio',
+                    type: 'audio',
+                    cors_audio_url: bestAudio.url
+                },
+                {
+                    format_id: 'audio_m4a',
+                    resolution: 'M4A Audio',
+                    ext: 'm4a',
+                    filesize: bestAudio.filesize,
+                    video_filesize: bestAudio.filesize,
+                    badge: 'Fast AAC',
+                    note: 'Original Studio Audio (Instant)',
+                    type: 'audio',
+                    cors_audio_url: bestAudio.url
+                }
+            ] : [];
+
+            return {
+                success: true,
+                video_id: vidId,
+                title: invData.title || `YouTube Video (${vidId})`,
+                author: invData.author || 'YouTube Channel',
+                duration,
+                duration_string: durStr,
+                thumbnail: `https://i.ytimg.com/vi/${vidId}/hqdefault.jpg`,
+                formats,
+                audio_formats: audioFormats,
+                elapsed_ms: elapsedMs
+            };
+        }
+
         async function fetchClientCompanionMeta(videoId) {
             if (!videoId) return null;
             const ctrl = new AbortController();
-            const timer = setTimeout(() => ctrl.abort(), 4500);
+            const timer = setTimeout(() => ctrl.abort(), 5000);
             try {
                 const resp = await fetch(`https://yt.chocolatemoo53.com/api/v1/videos/${videoId}`, {
                     signal: ctrl.signal,
@@ -291,7 +419,7 @@
                 if (!resp.ok) return null;
                 const data = await resp.json();
                 if (data && (data.adaptiveFormats || data.formatStreams)) {
-                    return JSON.stringify(data);
+                    return data;
                 }
             } catch (e) {
                 clearTimeout(timer);
@@ -321,13 +449,26 @@
             getFormatsBtn.disabled = true;
 
             const vidId = extractVideoIdClient(url);
-            const clientInv = await fetchClientCompanionMeta(vidId);
+            const clientInvObj = await fetchClientCompanionMeta(vidId);
+            if (clientInvObj) {
+                const elapsedMs = Math.round(performance.now() - tStart);
+                const parsedLocal = parseCompanionDataInBrowser(clientInvObj, vidId, elapsedMs);
+                if (parsedLocal) {
+                    loadingBox.style.display = 'none';
+                    getFormatsBtn.disabled = false;
+                    renderVideoPreview(parsedLocal);
+                    displayFormats(parsedLocal.formats || [], parsedLocal.audio_formats || []);
+                    // Warm server cache asynchronously without blocking the UI!
+                    const bgForm = new FormData();
+                    bgForm.append('url', url);
+                    bgForm.append('client_inv', JSON.stringify(clientInvObj));
+                    fetch('/get-formats', { method: 'POST', body: bgForm }).catch(() => {});
+                    return;
+                }
+            }
 
             const formData = new FormData();
             formData.append('url', url);
-            if (clientInv) {
-                formData.append('client_inv', clientInv);
-            }
 
             fetch('/get-formats', {
                 method: 'POST',
@@ -607,11 +748,20 @@
                 muxForm.append('video_id', currentVideoMeta.video_id);
                 muxForm.append('audio', audioBlob, 'audio.m4a');
 
-                const resp = await fetch('/api/mux', { method: 'POST', body: muxForm });
-                const muxRes = await resp.json();
-                if (!resp.ok || !muxRes.success) throw new Error(muxRes.error || 'MP3 conversion failed');
+                const resp = await fetch('/api/mux?binary=1', { method: 'POST', body: muxForm });
+                if (!resp.ok) {
+                    let errTxt = 'MP3 conversion failed';
+                    try { const j = await resp.json(); errTxt = j.error || errTxt; } catch (e) {}
+                    throw new Error(errTxt);
+                }
+                const fnHdr = resp.headers.get('X-Filename');
+                const filename = fnHdr ? decodeURIComponent(fnHdr) : `${currentVideoMeta.title}_${currentVideoMeta.video_id}.mp3`;
+                const mp3Blob = await resp.blob();
+                const blobUrl = URL.createObjectURL(mp3Blob);
+                progressFill.style.width = '100%';
+                progressPercent.textContent = '100%';
                 setDownloadButtonsDisabled(false);
-                renderDownloadSuccess(muxRes);
+                renderDownloadSuccess({ download_url: blobUrl, filename });
                 return;
             }
 
@@ -636,11 +786,20 @@
                 muxForm.append('audio', audioBlob, 'audio.m4a');
             }
 
-            const resp = await fetch('/api/mux', { method: 'POST', body: muxForm });
-            const muxRes = await resp.json();
-            if (!resp.ok || !muxRes.success) throw new Error(muxRes.error || 'MP4 muxing failed');
+            const resp = await fetch('/api/mux?binary=1', { method: 'POST', body: muxForm });
+            if (!resp.ok) {
+                let errTxt = 'MP4 muxing failed';
+                try { const j = await resp.json(); errTxt = j.error || errTxt; } catch (e) {}
+                throw new Error(errTxt);
+            }
+            const fnHdr = resp.headers.get('X-Filename');
+            const filename = fnHdr ? decodeURIComponent(fnHdr) : `${currentVideoMeta.title}_${fmt.resolution || 'HD'}_${currentVideoMeta.video_id}.mp4`;
+            const mp4Blob = await resp.blob();
+            const blobUrl = URL.createObjectURL(mp4Blob);
+            progressFill.style.width = '100%';
+            progressPercent.textContent = '100%';
             setDownloadButtonsDisabled(false);
-            renderDownloadSuccess(muxRes);
+            renderDownloadSuccess({ download_url: blobUrl, filename });
         }
 
         async function downloadVideo(fmtOrId, labelArg = '') {

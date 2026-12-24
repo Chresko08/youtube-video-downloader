@@ -352,7 +352,10 @@ def parse_invidious_payload(inv_data, video_id, chosen_inst="https://yt.chocolat
 
     audio_streams.sort(key=lambda x: (1 if x['is_m4a'] else 0, x['bitrate']), reverse=True)
     best_audio = audio_streams[0] if audio_streams else None
-    audio_size = best_audio['filesize'] if best_audio else 0
+    # Prefer fast compact M4A (itag 139) for video muxing so download + mux is 2.5x lighter and faster
+    m4a_streams = [a for a in audio_streams if a['is_m4a']]
+    fast_mux_audio = min(m4a_streams, key=lambda x: x['filesize'] or 999999999) if m4a_streams else best_audio
+    audio_size = fast_mux_audio['filesize'] if fast_mux_audio else 0
 
     by_res = {}
     stream_map = {}
@@ -410,8 +413,10 @@ def parse_invidious_payload(inv_data, video_id, chosen_inst="https://yt.chocolat
         return None
 
     public_formats = []
-    cors_audio_url = best_audio['candidates'][0] if (best_audio and best_audio.get('candidates')) else None
-    cors_audio_size = best_audio['filesize'] if best_audio else 0
+    cors_audio_url = fast_mux_audio['candidates'][0] if (fast_mux_audio and fast_mux_audio.get('candidates')) else None
+    cors_audio_size = fast_mux_audio['filesize'] if fast_mux_audio else 0
+    hq_cors_audio_url = best_audio['candidates'][0] if (best_audio and best_audio.get('candidates')) else cors_audio_url
+    hq_cors_audio_size = best_audio['filesize'] if best_audio else cors_audio_size
     for fmt in formats:
         cors_v_url = fmt['candidates'][0] if fmt.get('candidates') else fmt.get('url')
         public_formats.append({
@@ -459,23 +464,23 @@ def parse_invidious_payload(inv_data, video_id, chosen_inst="https://yt.chocolat
                 'format_id': 'audio_mp3',
                 'resolution': 'MP3 Audio',
                 'ext': 'mp3',
-                'filesize': best_audio['filesize'],
-                'video_filesize': best_audio['filesize'],
+                'filesize': hq_cors_audio_size,
+                'video_filesize': hq_cors_audio_size,
                 'badge': '192 kbps',
                 'note': 'Universal MP3 Audio',
                 'type': 'audio',
-                'cors_audio_url': cors_audio_url
+                'cors_audio_url': hq_cors_audio_url
             },
             {
                 'format_id': 'audio_m4a',
                 'resolution': 'M4A Audio',
                 'ext': 'm4a',
-                'filesize': best_audio['filesize'],
-                'video_filesize': best_audio['filesize'],
+                'filesize': hq_cors_audio_size,
+                'video_filesize': hq_cors_audio_size,
                 'badge': 'Fast AAC',
                 'note': 'Original Studio Audio (Instant)',
                 'type': 'audio',
-                'cors_audio_url': cors_audio_url
+                'cors_audio_url': hq_cors_audio_url
             }
         ]
 
@@ -491,7 +496,7 @@ def parse_invidious_payload(inv_data, video_id, chosen_inst="https://yt.chocolat
         'formats': public_formats,
         'audio_formats': audio_formats,
         'stream_map': stream_map,
-        'best_audio': best_audio
+        'best_audio': fast_mux_audio or best_audio
     }
 
 
@@ -1070,6 +1075,10 @@ def download_stream_parallel(candidates, expected_size, target_path, progress_cb
 
     proxies_dict = {"https": working_proxy, "http": working_proxy} if working_proxy else None
 
+    # When downloading through an HTTP proxy, avoid opening 10 parallel connections (which causes proxy resets);
+    # use 2 larger chunks (or 1 single continuous stream after the 64KB probe for files <= 8MB).
+    effective_chunks = 2 if working_proxy else num_chunks
+
     if total_size <= 262144:
         r = cffi_requests.get(working_url, headers={'User-Agent': DEFAULT_UA}, proxies=proxies_dict, impersonate="chrome", timeout=35, verify=False)
         with open(target_path, 'wb') as f:
@@ -1092,13 +1101,16 @@ def download_stream_parallel(candidates, expected_size, target_path, progress_cb
     if remaining <= 0:
         return True
 
-    chunk_size = max(524288, min(2621440, (remaining + num_chunks - 1) // num_chunks))
-    ranges = []
-    cur = start_offset
-    while cur < total_size:
-        end = min(total_size - 1, cur + chunk_size - 1)
-        ranges.append((cur, end))
-        cur = end + 1
+    if working_proxy and remaining <= 8 * 1024 * 1024:
+        ranges = [(start_offset, total_size - 1)]
+    else:
+        chunk_size = max(524288, min(3145728, (remaining + effective_chunks - 1) // effective_chunks))
+        ranges = []
+        cur = start_offset
+        while cur < total_size:
+            end = min(total_size - 1, cur + chunk_size - 1)
+            ranges.append((cur, end))
+            cur = end + 1
 
     file_lock = threading.Lock()
 
@@ -1488,7 +1500,7 @@ def diag():
             probe_results["raw_vr_status"] = {"error": str(e)}
     return jsonify({
         "status": "ok",
-        "version": "2.4.0-turbo",
+        "version": "2.5.0-turbo",
         "ytdlp_version": yt_dlp.version.__version__,
         "engines": ["browser_cors_parallel_range", "proxy_pool_invidious_companion", "innertube_android_vr_direct"],
         "ffmpeg": get_ffmpeg(),
@@ -1675,6 +1687,12 @@ def mux_uploaded_streams():
                     raise Exception(f"FFmpeg mux error: {proc2.stderr.decode('utf-8', errors='ignore')[:180]}")
         else:
             os.replace(v_temp, out_file)
+
+        if request.args.get('binary') == '1':
+            resp = make_response(send_from_directory(DOWNLOADS_DIR, out_filename, as_attachment=True, download_name=out_filename))
+            resp.headers['X-Filename'] = quote(out_filename)
+            resp.headers['X-Download-Url'] = f"/files/{quote(out_filename)}"
+            return resp
 
         return jsonify({
             "success": True,
