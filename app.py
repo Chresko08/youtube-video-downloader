@@ -37,6 +37,7 @@ PRIMARY_INVIDIOUS_INSTANCES = [
 _MEM_META_CACHE = {}
 _MEM_CACHE_LOCK = threading.Lock()
 _DYNAMIC_INVIDIOUS_CACHE = {"instances": [], "fetched_at": 0}
+_VR_VISITOR_CACHE = {"visitor_data": None, "fetched_at": 0}
 _EXTRACTOR_POOL = ThreadPoolExecutor(max_workers=8)
 
 
@@ -700,34 +701,80 @@ def _merge_invidious_into_cache(video_id, inv_res):
 
 
 def extract_via_pytubefix_vr(url, video_id=None):
-    from pytubefix import YouTube
+    from pytubefix.innertube import InnerTube
     vid = video_id or extract_video_id(url)
-    for client_name in ('ANDROID_VR', 'ANDROID', 'IOS'):
-        try:
-            yt = YouTube(url, client=client_name)
-            streams = yt.streams
-            duration = int(yt.length or 0)
+    if not vid:
+        return None
 
-            audio_streams = []
-            for s in streams:
-                if getattr(s, 'is_sabr', False) or not getattr(s, 'url', None):
+    for client_name in ('ANDROID_VR', 'IOS', 'ANDROID'):
+        try:
+            it = InnerTube(client_name)
+            now = time.time()
+            vd = _VR_VISITOR_CACHE.get("visitor_data") if (now - _VR_VISITOR_CACHE.get("fetched_at", 0) < 1800) else None
+            if not vd:
+                resp1 = it.player(vid)
+                vd = resp1.get("responseContext", {}).get("visitorData")
+                if not vd:
+                    for stp in resp1.get("responseContext", {}).get("serviceTrackingParams", []):
+                        for p in stp.get("params", []):
+                            if p.get("key") == "visitor_data":
+                                vd = p.get("value")
+                                break
+                if vd:
+                    _VR_VISITOR_CACHE["visitor_data"] = vd
+                    _VR_VISITOR_CACHE["fetched_at"] = now
+                if resp1.get("playabilityStatus", {}).get("status") == "OK" and resp1.get("streamingData", {}).get("adaptiveFormats"):
+                    resp = resp1
+                elif vd:
+                    it.insert_visitor_data(vd)
+                    resp = it.player(vid)
+                else:
                     continue
-                if s.type == 'audio':
-                    itag = str(s.itag)
-                    fsize = int(getattr(s, '_filesize', 0) or 0)
-                    mime = str(s.mime_type or '')
-                    is_m4a = ('mp4' in mime or itag in ('140', '139'))
-                    abr_num = int(re.sub(r'\D', '', str(s.abr or '128')) or 128) * 1000
+            else:
+                it.insert_visitor_data(vd)
+                resp = it.player(vid)
+                if resp.get("playabilityStatus", {}).get("status") != "OK":
+                    # Refresh visitorData once if expired
+                    it2 = InnerTube(client_name)
+                    resp1 = it2.player(vid)
+                    vd = resp1.get("responseContext", {}).get("visitorData")
+                    if vd:
+                        _VR_VISITOR_CACHE["visitor_data"] = vd
+                        _VR_VISITOR_CACHE["fetched_at"] = time.time()
+                        it2.insert_visitor_data(vd)
+                        resp = it2.player(vid)
+
+            if resp.get("playabilityStatus", {}).get("status") != "OK":
+                continue
+
+            vdetails = resp.get("videoDetails", {})
+            sdata = resp.get("streamingData", {})
+            adaptive = sdata.get("adaptiveFormats", [])
+            if not adaptive:
+                continue
+
+            duration = int(vdetails.get("lengthSeconds") or 0)
+            audio_streams = []
+            for f in adaptive:
+                mime = str(f.get("mimeType") or "")
+                f_url = f.get("url")
+                if not f_url:
+                    continue
+                if "audio" in mime:
+                    itag = str(f.get("itag", ""))
+                    fsize = int(f.get("contentLength") or 0)
+                    bitrate = int(f.get("bitrate") or 128000)
                     if not fsize and duration:
-                        fsize = int(duration * abr_num / 8)
+                        fsize = int(duration * bitrate / 8)
+                    is_m4a = ("mp4" in mime or itag in ("140", "139"))
                     audio_streams.append({
                         'itag': itag,
-                        'url': s.url,
-                        'candidates': [s.url],
+                        'url': f_url,
+                        'candidates': [f_url],
                         'filesize': fsize,
                         'ext': 'm4a' if is_m4a else 'webm',
                         'is_m4a': is_m4a,
-                        'bitrate': abr_num
+                        'bitrate': bitrate
                     })
 
             audio_streams.sort(key=lambda x: (1 if x['is_m4a'] else 0, x['bitrate']), reverse=True)
@@ -737,25 +784,21 @@ def extract_via_pytubefix_vr(url, video_id=None):
             by_res = {}
             stream_map = {}
 
-            for s in streams:
-                if getattr(s, 'is_sabr', False) or not getattr(s, 'url', None):
-                    continue
-                # Skip itag 18 on ANDROID_VR since adaptive streams have higher quality and don't 403
-                if s.type == 'video' and s.resolution and str(s.itag) != '18':
-                    h_str = str(s.resolution).rstrip('pP')
-                    if not h_str.isdigit():
+            for f in adaptive:
+                mime = str(f.get("mimeType") or "")
+                f_url = f.get("url")
+                height = int(f.get("height") or 0)
+                if "video" in mime and f_url and height > 0:
+                    fid = str(f.get("itag", f"{height}p"))
+                    if fid == "18":
                         continue
-                    height = int(h_str)
-                    fid = str(s.itag)
-                    mime = str(s.mime_type or '')
-                    vcodec = str(getattr(s, 'video_codec', '') or '')
-                    fps = int(getattr(s, 'fps', 30) or 30)
-                    fsize = int(getattr(s, '_filesize', 0) or 0)
-                    if not fsize and getattr(s, 'bitrate', None) and duration:
-                        fsize = int(duration * int(s.bitrate) / 8)
-
-                    is_avc1 = ('avc1' in vcodec or 'h264' in vcodec.lower() or fid in ('160', '133', '134', '135', '136', '298', '137', '299'))
-                    is_mp4 = ('mp4' in mime)
+                    fps = int(f.get("fps") or 30)
+                    fsize = int(f.get("contentLength") or 0)
+                    bitrate = int(f.get("bitrate") or 0)
+                    if not fsize and bitrate and duration:
+                        fsize = int(duration * bitrate / 8)
+                    is_avc1 = ("avc1" in mime or fid in ("160", "133", "134", "135", "136", "298", "137", "299"))
+                    is_mp4 = ("mp4" in mime)
 
                     entry = {
                         'format_id': fid,
@@ -771,8 +814,8 @@ def extract_via_pytubefix_vr(url, video_id=None):
                         'type': 'video',
                         'is_avc1': is_avc1,
                         'is_mp4': is_mp4,
-                        'url': s.url,
-                        'candidates': [s.url],
+                        'url': f_url,
+                        'candidates': [f_url],
                     }
                     stream_map[fid] = entry
                     stream_map[f"{height}p"] = entry
@@ -852,10 +895,10 @@ def extract_via_pytubefix_vr(url, video_id=None):
                 ]
 
             return {
-                'engine': f'pytubefix_{client_name.lower()}',
+                'engine': f'innertube_{client_name.lower()}',
                 'video_id': vid,
-                'title': yt.title or f"YouTube Video ({vid})",
-                'author': yt.author or 'YouTube Channel',
+                'title': vdetails.get("title") or f"YouTube Video ({vid})",
+                'author': vdetails.get("author") or 'YouTube Channel',
                 'duration': duration,
                 'duration_string': format_duration(duration),
                 'thumbnail': f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
@@ -865,7 +908,7 @@ def extract_via_pytubefix_vr(url, video_id=None):
                 'best_audio': best_audio
             }
         except Exception as e:
-            print(f"pytubefix ({client_name}) notice: {e}")
+            print(f"InnerTube ({client_name}) notice: {e}")
             continue
     return None
 
@@ -1344,22 +1387,39 @@ def diag():
     if probe_url:
         vid = extract_video_id(probe_url)
         try:
-            from curl_cffi import requests as cffi_requests
-            r_choco = cffi_requests.get(f"https://yt.chocolatemoo53.com/api/v1/videos/{vid}", impersonate="chrome", timeout=7, verify=False)
-            probe_results["raw_choco"] = {"status": r_choco.status_code, "len": len(r_choco.text), "sample": r_choco.text[:150]}
+            t0 = time.time()
+            r_vr = extract_via_pytubefix_vr(probe_url, vid)
+            probe_results["innertube_vr"] = {
+                "ok": bool(r_vr and r_vr.get("formats")),
+                "elapsed": round(time.time() - t0, 2),
+                "formats": len(r_vr.get("formats", [])) if r_vr else 0
+            }
         except Exception as e:
-            probe_results["raw_choco"] = {"error": str(e)}
+            probe_results["innertube_vr"] = {"error": str(e)}
         try:
-            from pytubefix import YouTube
-            yt = YouTube(probe_url, client="ANDROID_VR")
-            probe_results["raw_pt_vr"] = {"title": yt.title, "streams": len(yt.streams)}
+            from pytubefix.innertube import InnerTube
+            it = InnerTube("ANDROID_VR")
+            r1 = it.player(vid)
+            vd = r1.get("responseContext", {}).get("visitorData")
+            if vd:
+                it.insert_visitor_data(vd)
+                r2 = it.player(vid)
+                probe_results["raw_vr_status"] = {
+                    "r1_status": r1.get("playabilityStatus", {}).get("status"),
+                    "vd_found": True,
+                    "r2_status": r2.get("playabilityStatus", {}).get("status"),
+                    "r2_reason": r2.get("playabilityStatus", {}).get("reason"),
+                    "adaptive": len(r2.get("streamingData", {}).get("adaptiveFormats", []))
+                }
+            else:
+                probe_results["raw_vr_status"] = {"r1_status": r1.get("playabilityStatus")}
         except Exception as e:
-            probe_results["raw_pt_vr"] = {"error": str(e)}
+            probe_results["raw_vr_status"] = {"error": str(e)}
     return jsonify({
         "status": "ok",
-        "version": "2.2.0-turbo",
+        "version": "2.3.0-turbo",
         "ytdlp_version": yt_dlp.version.__version__,
-        "engines": ["client_assisted_cors_companion", "pytubefix_android_vr_parallel", "invidious_companion_parallel", "ytdlp_visionos_parallel"],
+        "engines": ["innertube_android_vr_direct", "client_assisted_cors_companion", "invidious_companion_parallel", "ytdlp_visionos_parallel"],
         "ffmpeg": get_ffmpeg(),
         "probe": probe_results
     })
@@ -1381,32 +1441,24 @@ def get_formats():
     if not vid_id:
         return jsonify({"success": False, "error": "Invalid YouTube link. Please check the URL and try again."})
 
-    # If the browser pre-fetched Invidious companion JSON via CORS (zero-datacenter-block path), parse & cache in <2ms!
+    # If the browser pre-fetched Invidious companion JSON via CORS, keep it as a fallback AFTER checking server-side InnerTube VR
+    # (because server-side InnerTube VR generates googlevideo URLs bound to the server's own IP!)
     client_inv_raw = request.form.get('client_inv') or ((request.json or {}).get('client_inv') if request.is_json else None)
+    parsed_client_inv = None
     if client_inv_raw:
         try:
             inv_obj = json.loads(client_inv_raw) if isinstance(client_inv_raw, str) else client_inv_raw
-            parsed = parse_invidious_payload(inv_obj, vid_id, "https://yt.chocolatemoo53.com")
-            if parsed and parsed.get('formats'):
-                save_meta_cache(vid_id, parsed)
-                return jsonify({
-                    "success": True,
-                    "video_id": vid_id,
-                    "title": parsed.get('title'),
-                    "author": parsed.get('author'),
-                    "duration": parsed.get('duration'),
-                    "duration_string": parsed.get('duration_string'),
-                    "thumbnail": parsed.get('thumbnail'),
-                    "formats": parsed.get('formats', []),
-                    "audio_formats": parsed.get('audio_formats', []),
-                    "engine": "client_cors_companion",
-                    "elapsed_ms": int((time.time() - t0) * 1000)
-                })
+            parsed_client_inv = parse_invidious_payload(inv_obj, vid_id, "https://yt.chocolatemoo53.com")
         except Exception as e:
             print(f"client_inv parse notice: {e}")
 
     try:
         meta = extract_metadata_fast(url)
+        if not meta and parsed_client_inv:
+            meta = parsed_client_inv
+            save_meta_cache(vid_id, meta)
+        elif meta and parsed_client_inv and meta.get('stream_map'):
+            _merge_invidious_into_cache(vid_id, parsed_client_inv)
         if meta and meta.get('formats'):
             return jsonify({
                 "success": True,
