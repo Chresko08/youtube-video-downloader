@@ -351,10 +351,81 @@ h1 {
 
 .progress-panel {
     margin-top: 1.5rem;
-    padding: 1.2rem 1.25rem;
+    padding: 1.25rem 1.3rem;
     border-radius: var(--radius-md);
     background-color: var(--bg-elevated);
     border: 1px solid var(--border-color);
+}
+
+/* 3-Step Visual Phase Stepper */
+.phase-stepper {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 1rem;
+    padding-bottom: 0.85rem;
+    border-bottom: 1px solid var(--border-color);
+    gap: 0.4rem;
+}
+
+.phase-step {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    font-size: 0.78rem;
+    font-weight: 600;
+    color: var(--text-muted);
+    transition: color 0.25s ease;
+}
+
+.phase-badge {
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 0.72rem;
+    font-weight: 700;
+    background-color: var(--bg-input);
+    border: 1.5px solid var(--border-color);
+    color: var(--text-muted);
+    transition: all 0.25s ease;
+}
+
+.phase-step.active {
+    color: var(--text-primary);
+}
+
+.phase-step.active .phase-badge {
+    background-color: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+    box-shadow: 0 0 10px var(--accent-glow);
+}
+
+.phase-step.done {
+    color: var(--success);
+}
+
+.phase-step.done .phase-badge {
+    background-color: var(--success);
+    border-color: var(--success);
+    color: #fff;
+}
+
+.phase-connector {
+    flex: 1;
+    height: 2px;
+    background-color: var(--border-color);
+    border-radius: 999px;
+    min-width: 16px;
+    transition: background-color 0.25s ease;
+}
+
+.phase-connector.done {
+    background-color: var(--success);
 }
 
 .progress-header {
@@ -384,6 +455,16 @@ h1 {
     font-family: 'JetBrains Mono', monospace;
 }
 
+.timer-pill {
+    font-size: 0.75rem;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 6px;
+    background-color: var(--bg-input);
+    border: 1px solid var(--border-color);
+    color: var(--text-secondary);
+}
+
 .metric-pill {
     font-size: 0.78rem;
     color: var(--text-secondary);
@@ -393,11 +474,13 @@ h1 {
     font-size: 0.9rem;
     font-weight: 700;
     color: var(--accent);
+    min-width: 38px;
+    text-align: right;
 }
 
 .progress-track {
     width: 100%;
-    height: 10px;
+    height: 11px;
     background-color: var(--bg-input);
     border-radius: 999px;
     overflow: hidden;
@@ -408,7 +491,27 @@ h1 {
     height: 100%;
     background: linear-gradient(90deg, var(--accent), #ff6b4a);
     border-radius: 999px;
-    transition: width 0.3s ease;
+    transition: width 0.2s ease;
+}
+
+.progress-fill.is-active {
+    background-image: linear-gradient(
+        45deg,
+        rgba(255, 255, 255, 0.22) 25%,
+        transparent 25%,
+        transparent 50%,
+        rgba(255, 255, 255, 0.22) 50%,
+        rgba(255, 255, 255, 0.22) 75%,
+        transparent 75%,
+        transparent
+    ), linear-gradient(90deg, var(--accent), #ff6b4a);
+    background-size: 24px 24px, 100% 100%;
+    animation: progress-stripes 0.7s linear infinite;
+}
+
+@keyframes progress-stripes {
+    from { background-position: 24px 0, 0 0; }
+    to { background-position: 0 0, 0 0; }
 }
 
 /* Messages */
@@ -723,5 +826,13 @@ h1 {
 
     .format-item .btn-download {
         width: 100%;
+    }
+
+    .phase-step {
+        font-size: 0.72rem;
+    }
+
+    .phase-connector {
+        min-width: 8px;
     }
 }

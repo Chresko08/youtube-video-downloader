@@ -1502,7 +1502,7 @@ def diag():
             probe_results["raw_vr_status"] = {"error": str(e)}
     return jsonify({
         "status": "ok",
-        "version": "2.5.0-turbo",
+        "version": "2.6.0-turbo",
         "ytdlp_version": yt_dlp.version.__version__,
         "engines": ["browser_cors_parallel_range", "proxy_pool_invidious_companion", "innertube_android_vr_direct"],
         "ffmpeg": get_ffmpeg(),
@@ -1691,9 +1691,12 @@ def mux_uploaded_streams():
             os.replace(v_temp, out_file)
 
         if request.args.get('binary') == '1':
+            final_size = os.path.getsize(out_file) if os.path.exists(out_file) else 0
             resp = make_response(send_from_directory(DOWNLOADS_DIR, out_filename, as_attachment=True, download_name=out_filename))
             resp.headers['X-Filename'] = quote(out_filename)
             resp.headers['X-Download-Url'] = f"/files/{quote(out_filename)}"
+            resp.headers['X-File-Size'] = str(final_size)
+            resp.headers['Content-Length'] = str(final_size)
             return resp
 
         return jsonify({
