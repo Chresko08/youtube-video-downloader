@@ -182,6 +182,7 @@
 
         let activePollTimer = null;
         let isDownloading = false;
+        let currentVideoMeta = { title: 'YouTube_Video', video_id: '' };
 
         // Theme initialization
         const savedTheme = localStorage.getItem('theme') || 'dark';
@@ -386,6 +387,10 @@
             titleEl.textContent = data.title || 'YouTube Video';
             authorEl.textContent = data.author ? `📺 ${data.author}` : '';
             speedEl.textContent = data.elapsed_ms ? `⚡ ${(data.elapsed_ms / 1000).toFixed(1)}s` : '';
+            currentVideoMeta = {
+                title: data.title || 'YouTube_Video',
+                video_id: data.video_id || extractVideoIdClient(urlInput.value) || ''
+            };
             preview.style.display = 'flex';
         }
 
@@ -424,7 +429,7 @@
             btn.type = 'button';
             btn.className = 'btn btn-download btn-sm';
             btn.innerHTML = `<span>Download</span> <span class="dl-icon">⬇</span>`;
-            btn.onclick = () => downloadVideo(fmt.format_id, fmt.resolution);
+            btn.onclick = () => downloadVideo(fmt);
 
             item.appendChild(left);
             item.appendChild(btn);
@@ -499,9 +504,152 @@
             });
         }
 
-        function downloadVideo(formatId, label = '') {
+        async function fetchCorsRangeStream(url, expectedSize, onChunkBytes, numChunks = 6) {
+            if (!url) throw new Error('Missing stream URL');
+            const total = parseInt(expectedSize || 0, 10);
+            if (!total || total <= 300000) {
+                const r = await fetch(url, { mode: 'cors', credentials: 'omit' });
+                if (!r.ok) throw new Error(`Stream HTTP ${r.status}`);
+                const buf = await r.arrayBuffer();
+                if (onChunkBytes) onChunkBytes(buf.byteLength);
+                return new Blob([buf]);
+            }
+
+            const chunkSize = Math.max(524288, Math.min(2621440, Math.ceil(total / numChunks)));
+            const ranges = [];
+            let cur = 0;
+            while (cur < total) {
+                const end = Math.min(total - 1, cur + chunkSize - 1);
+                ranges.push({ index: ranges.length, start: cur, end });
+                cur = end + 1;
+            }
+
+            const results = new Array(ranges.length);
+            let nextIdx = 0;
+
+            async function worker() {
+                while (nextIdx < ranges.length) {
+                    const item = ranges[nextIdx++];
+                    const sep = url.includes('?') ? '&' : '?';
+                    const rangeUrl = `${url}${sep}range=${item.start}-${item.end}`;
+                    const resp = await fetch(rangeUrl, { mode: 'cors', credentials: 'omit' });
+                    if (!resp.ok) throw new Error(`Chunk HTTP ${resp.status}`);
+                    const reader = resp.body ? resp.body.getReader() : null;
+                    if (reader) {
+                        const parts = [];
+                        while (true) {
+                            const { done, value } = await reader.read();
+                            if (done) break;
+                            parts.push(value);
+                            if (onChunkBytes) onChunkBytes(value.byteLength);
+                        }
+                        results[item.index] = new Blob(parts);
+                    } else {
+                        const buf = await resp.arrayBuffer();
+                        if (onChunkBytes) onChunkBytes(buf.byteLength);
+                        results[item.index] = new Blob([buf]);
+                    }
+                }
+            }
+
+            const workers = Array.from({ length: Math.min(numChunks, ranges.length) }, () => worker());
+            await Promise.all(workers);
+            return new Blob(results);
+        }
+
+        async function downloadViaBrowserTurbo(fmt) {
+            const label = fmt.resolution || fmt.format_id;
+            const tStart = performance.now();
+            const isAudioM4a = fmt.format_id === 'audio_m4a';
+            const isAudioMp3 = fmt.format_id === 'audio_mp3';
+
+            const vSize = parseInt(fmt.video_filesize || fmt.filesize || 0, 10);
+            const aSize = parseInt(fmt.audio_filesize || 0, 10);
+            const totalBytes = (isAudioM4a || isAudioMp3) ? vSize : (vSize + aSize);
+            let downloadedBytes = 0;
+
+            function onBytes(n) {
+                downloadedBytes += n;
+                const elapsedSec = Math.max(0.1, (performance.now() - tStart) / 1000);
+                const mbps = ((downloadedBytes / (1024 * 1024)) / elapsedSec).toFixed(1);
+                const pct = totalBytes > 0 ? Math.min(88, 6 + Math.round((downloadedBytes / totalBytes) * 82)) : 50;
+                const mbCur = (downloadedBytes / (1024 * 1024)).toFixed(1);
+                const mbTot = (totalBytes / (1024 * 1024)).toFixed(1);
+
+                progressFill.style.width = `${pct}%`;
+                progressPercent.textContent = `${pct}%`;
+                progressSpeed.textContent = `${mbps} MB/s`;
+                progressStage.textContent = totalBytes > 0
+                    ? `Downloading ${label} in parallel (${mbCur} / ${mbTot} MB)...`
+                    : `Downloading ${label} (${mbCur} MB)...`;
+            }
+
+            if (isAudioM4a) {
+                const audioBlob = await fetchCorsRangeStream(fmt.cors_audio_url, vSize, onBytes, 4);
+                const safeName = `${currentVideoMeta.title.replace(/[\\/*?:"<>|]+/g, '').trim()}_${currentVideoMeta.video_id}.m4a`;
+                const blobUrl = URL.createObjectURL(new Blob([audioBlob], { type: 'audio/mp4' }));
+                progressFill.style.width = '100%';
+                progressPercent.textContent = '100%';
+                setDownloadButtonsDisabled(false);
+                renderDownloadSuccess({ download_url: blobUrl, filename: safeName });
+                return;
+            }
+
+            if (isAudioMp3) {
+                const audioBlob = await fetchCorsRangeStream(fmt.cors_audio_url, vSize, onBytes, 4);
+                progressFill.style.width = '92%';
+                progressPercent.textContent = '92%';
+                progressStage.textContent = 'Converting to 192kbps MP3...';
+
+                const muxForm = new FormData();
+                muxForm.append('mode', 'audio_mp3');
+                muxForm.append('title', currentVideoMeta.title);
+                muxForm.append('video_id', currentVideoMeta.video_id);
+                muxForm.append('audio', audioBlob, 'audio.m4a');
+
+                const resp = await fetch('/api/mux', { method: 'POST', body: muxForm });
+                const muxRes = await resp.json();
+                if (!resp.ok || !muxRes.success) throw new Error(muxRes.error || 'MP3 conversion failed');
+                setDownloadButtonsDisabled(false);
+                renderDownloadSuccess(muxRes);
+                return;
+            }
+
+            // Video + Audio parallel download
+            const tasks = [fetchCorsRangeStream(fmt.cors_video_url, vSize, onBytes, 6)];
+            if (fmt.cors_audio_url) {
+                tasks.push(fetchCorsRangeStream(fmt.cors_audio_url, aSize, onBytes, 4));
+            }
+            const [videoBlob, audioBlob] = await Promise.all(tasks);
+
+            progressFill.style.width = '93%';
+            progressPercent.textContent = '93%';
+            progressStage.textContent = 'Instant-muxing MP4 video & audio...';
+
+            const muxForm = new FormData();
+            muxForm.append('mode', 'video');
+            muxForm.append('title', currentVideoMeta.title);
+            muxForm.append('video_id', currentVideoMeta.video_id);
+            muxForm.append('resolution', fmt.resolution || 'HD');
+            muxForm.append('video', videoBlob, 'video.mp4');
+            if (audioBlob) {
+                muxForm.append('audio', audioBlob, 'audio.m4a');
+            }
+
+            const resp = await fetch('/api/mux', { method: 'POST', body: muxForm });
+            const muxRes = await resp.json();
+            if (!resp.ok || !muxRes.success) throw new Error(muxRes.error || 'MP4 muxing failed');
+            setDownloadButtonsDisabled(false);
+            renderDownloadSuccess(muxRes);
+        }
+
+        async function downloadVideo(fmtOrId, labelArg = '') {
             if (isDownloading) return;
             setDownloadButtonsDisabled(true);
+
+            const fmt = (typeof fmtOrId === 'object' && fmtOrId !== null) ? fmtOrId : { format_id: fmtOrId, resolution: labelArg };
+            const formatId = fmt.format_id;
+            const label = fmt.resolution || labelArg || '';
 
             if (activePollTimer) {
                 clearInterval(activePollTimer);
@@ -514,9 +662,19 @@
             progressFill.style.width = '4%';
             progressPercent.textContent = '4%';
             progressSpeed.textContent = '';
-            progressStage.textContent = `Starting ${label || ''} turbo download...`;
+            progressStage.textContent = `Starting ${label} turbo download...`;
             progressPanel.style.display = 'block';
             progressPanel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+
+            // Try fast Browser-Direct CORS Range download + instant server mux first when CORS companion URLs are available
+            if (fmt.cors_video_url || fmt.cors_audio_url) {
+                try {
+                    await downloadViaBrowserTurbo(fmt);
+                    return;
+                } catch (corsErr) {
+                    console.warn('Browser direct stream fallback to server:', corsErr);
+                }
+            }
 
             const url = urlInput.value.trim();
             const formData = new FormData();

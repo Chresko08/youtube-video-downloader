@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import quote
 
 app = Flask(__name__)
+app.config['MAX_CONTENT_LENGTH'] = 500 * 1024 * 1024
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DOWNLOADS_DIR = os.path.join(BASE_DIR, 'downloads')
@@ -34,11 +35,16 @@ PRIMARY_INVIDIOUS_INSTANCES = [
     "https://yt.chocolatemoo53.com",
 ]
 
+SEED_PROXIES = [
+    "http://88.222.65.45:3128",
+]
+
 _MEM_META_CACHE = {}
 _MEM_CACHE_LOCK = threading.Lock()
 _DYNAMIC_INVIDIOUS_CACHE = {"instances": [], "fetched_at": 0}
 _VR_VISITOR_CACHE = {"visitor_data": None, "fetched_at": 0}
-_EXTRACTOR_POOL = ThreadPoolExecutor(max_workers=8)
+_PROXY_CACHE = {"proxies": list(SEED_PROXIES), "fetched_at": 0}
+_EXTRACTOR_POOL = ThreadPoolExecutor(max_workers=12)
 
 
 def get_ffmpeg():
@@ -239,11 +245,48 @@ def get_invidious_instances():
     return instances
 
 
+def get_candidate_proxies():
+    """Return cached working proxies + fresh proxies from proxifly when on a blocked datacenter IP."""
+    proxy_file = os.path.join(STATE_DIR, "working_proxies.json")
+    saved = _read_json(proxy_file)
+    now = time.time()
+    if saved and saved.get("proxies") and (now - saved.get("updated_at", 0) < 900):
+        return saved["proxies"]
+
+    proxies = list(SEED_PROXIES)
+    try:
+        from curl_cffi import requests as cffi_requests
+        r = cffi_requests.get(
+            "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/http/data.txt",
+            timeout=4,
+            verify=False
+        )
+        if r.status_code == 200:
+            for line in r.text.splitlines():
+                p = line.strip()
+                if p and p not in proxies:
+                    proxies.append(p)
+                if len(proxies) >= 35:
+                    break
+    except Exception:
+        pass
+    return proxies
+
+
+def record_working_proxy(proxy_url):
+    if not proxy_url:
+        return
+    proxy_file = os.path.join(STATE_DIR, "working_proxies.json")
+    saved = _read_json(proxy_file) or {"proxies": []}
+    cur = [proxy_url] + [p for p in saved.get("proxies", []) if p != proxy_url]
+    _atomic_write_json(proxy_file, {"proxies": cur[:10], "updated_at": time.time()})
+
+
 def _build_proxy_candidates(stream_url, instance_base=None):
-    """Return ordered list of candidate URLs: direct googlevideo, companion issuer proxy, instance proxy."""
+    """Return ordered list of candidate URLs: companion issuer proxy (CORS & proxy friendly), instance proxy, direct googlevideo."""
     if not stream_url:
         return []
-    candidates = [stream_url]
+    candidates = []
     try:
         parsed = urllib.parse.urlparse(stream_url)
         qs = urllib.parse.parse_qs(parsed.query)
@@ -252,8 +295,7 @@ def _build_proxy_candidates(stream_url, instance_base=None):
             comp_url = urllib.parse.urlunparse((
                 'https', issuer, parsed.path, parsed.params, parsed.query, parsed.fragment
             ))
-            if comp_url not in candidates:
-                candidates.append(comp_url)
+            candidates.append(comp_url)
         if instance_base:
             inst_host = urllib.parse.urlparse(instance_base).netloc
             if inst_host and inst_host != parsed.netloc:
@@ -264,6 +306,8 @@ def _build_proxy_candidates(stream_url, instance_base=None):
                     candidates.append(inst_url)
     except Exception:
         pass
+    if stream_url not in candidates:
+        candidates.append(stream_url)
     return candidates
 
 
@@ -366,17 +410,24 @@ def parse_invidious_payload(inv_data, video_id, chosen_inst="https://yt.chocolat
         return None
 
     public_formats = []
+    cors_audio_url = best_audio['candidates'][0] if (best_audio and best_audio.get('candidates')) else None
+    cors_audio_size = best_audio['filesize'] if best_audio else 0
     for fmt in formats:
+        cors_v_url = fmt['candidates'][0] if fmt.get('candidates') else fmt.get('url')
         public_formats.append({
             'format_id': fmt['format_id'],
             'resolution': fmt['resolution'],
             'height': fmt['height'],
             'ext': 'mp4',
             'filesize': fmt['filesize'],
+            'video_filesize': fmt['video_filesize'],
+            'audio_filesize': cors_audio_size,
             'fps': fmt['fps'],
             'badge': fmt['badge'],
             'note': fmt['note'],
-            'type': 'video'
+            'type': 'video',
+            'cors_video_url': cors_v_url,
+            'cors_audio_url': cors_audio_url
         })
 
     audio_formats = []
@@ -409,18 +460,22 @@ def parse_invidious_payload(inv_data, video_id, chosen_inst="https://yt.chocolat
                 'resolution': 'MP3 Audio',
                 'ext': 'mp3',
                 'filesize': best_audio['filesize'],
+                'video_filesize': best_audio['filesize'],
                 'badge': '192 kbps',
                 'note': 'Universal MP3 Audio',
-                'type': 'audio'
+                'type': 'audio',
+                'cors_audio_url': cors_audio_url
             },
             {
                 'format_id': 'audio_m4a',
                 'resolution': 'M4A Audio',
                 'ext': 'm4a',
                 'filesize': best_audio['filesize'],
+                'video_filesize': best_audio['filesize'],
                 'badge': 'Fast AAC',
                 'note': 'Original Studio Audio (Instant)',
-                'type': 'audio'
+                'type': 'audio',
+                'cors_audio_url': cors_audio_url
             }
         ]
 
@@ -443,55 +498,59 @@ def parse_invidious_payload(inv_data, video_id, chosen_inst="https://yt.chocolat
 def extract_via_invidious(video_id):
     if not video_id:
         return None
+    from curl_cffi import requests as cffi_requests
 
-    def try_instance(inst):
+    def try_instance(inst, proxy_url=None):
         api_url = f"{inst}/api/v1/videos/{video_id}"
-        raw = None
-        try:
-            from curl_cffi import requests as cffi_requests
-            r = cffi_requests.get(api_url, impersonate="chrome", timeout=7, verify=False)
-            if r.status_code == 200:
-                raw = r.text
-        except Exception:
-            pass
-        if not raw:
-            req = urllib.request.Request(api_url, headers={'User-Agent': DEFAULT_UA})
-            with urllib.request.urlopen(req, context=SSL_CTX, timeout=7.0) as resp:
-                raw = resp.read().decode('utf-8', errors='ignore')
-        if not raw or not raw.strip().startswith('{'):
-            return None
-        data = json.loads(raw)
-        if 'adaptiveFormats' in data or 'formatStreams' in data:
-            return inst, data
+        proxies = {"https": proxy_url, "http": proxy_url} if proxy_url else None
+        r = cffi_requests.get(api_url, proxies=proxies, impersonate="chrome", timeout=6.5, verify=False)
+        if r.status_code == 200 and r.text.strip().startswith('{'):
+            data = r.json()
+            if 'adaptiveFormats' in data or 'formatStreams' in data:
+                if proxy_url:
+                    record_working_proxy(proxy_url)
+                return inst, data, proxy_url
         return None
 
     chosen_inst = None
     inv_data = None
+    used_proxy = None
+
+    # 1. Try direct first (fast on non-blocked IPs)
     for inst in PRIMARY_INVIDIOUS_INSTANCES:
         try:
-            res = try_instance(inst)
+            res = try_instance(inst, None)
             if res:
-                chosen_inst, inv_data = res
+                chosen_inst, inv_data, used_proxy = res
                 break
         except Exception:
             continue
 
+    # 2. If direct returned 403 (datacenter IP like Render), race top candidate HTTP proxies concurrently!
     if not inv_data:
-        for inst in get_invidious_instances():
-            if inst in PRIMARY_INVIDIOUS_INSTANCES:
-                continue
+        inst = PRIMARY_INVIDIOUS_INSTANCES[0]
+        cand_proxies = get_candidate_proxies()[:18]
+        with ThreadPoolExecutor(max_workers=min(12, max(1, len(cand_proxies)))) as pool:
+            futs = {pool.submit(try_instance, inst, p): p for p in cand_proxies}
             try:
-                res = try_instance(inst)
-                if res:
-                    chosen_inst, inv_data = res
-                    break
+                for fut in as_completed(futs, timeout=8):
+                    try:
+                        res = fut.result()
+                        if res:
+                            chosen_inst, inv_data, used_proxy = res
+                            break
+                    except Exception:
+                        pass
             except Exception:
-                continue
+                pass
 
     if not inv_data:
         return None
 
-    return parse_invidious_payload(inv_data, video_id, chosen_inst)
+    parsed = parse_invidious_payload(inv_data, video_id, chosen_inst)
+    if parsed and used_proxy:
+        parsed['proxy_url'] = used_proxy
+    return parsed
 
 
 def extract_via_ytdlp(url, video_id=None):
@@ -955,56 +1014,77 @@ def extract_metadata_fast(url):
     return None
 
 
-def download_stream_parallel(candidates, expected_size, target_path, progress_cb=None, num_chunks=6):
+def download_stream_parallel(candidates, expected_size, target_path, progress_cb=None, num_chunks=6, proxy_url=None):
     """
-    High-speed multi-connection HTTP Range downloader with automatic candidate failover.
-    Probes candidates in order to find the first responding with 200/206, then downloads chunks in parallel.
+    High-speed multi-connection HTTP Range downloader with automatic candidate and proxy failover.
     """
     if not candidates:
         raise Exception("No stream URL candidates available.")
+    from curl_cffi import requests as cffi_requests
 
     working_url = None
+    working_proxy = None
     total_size = int(expected_size or 0)
-
-    # Probe first 64KB to validate URL and discover content-length if unknown
     first_chunk_data = None
-    for cand in candidates:
-        try:
-            req = urllib.request.Request(
-                cand,
-                headers={'User-Agent': DEFAULT_UA, 'Range': 'bytes=0-65535'}
-            )
-            with urllib.request.urlopen(req, context=SSL_CTX, timeout=10) as resp:
-                ctype = resp.headers.get('Content-Type', '')
+
+    proxy_options = [None]
+    if proxy_url:
+        proxy_options.append(proxy_url)
+    for p in get_candidate_proxies()[:6]:
+        if p not in proxy_options:
+            proxy_options.append(p)
+
+    # Probe first 64KB across (direct, then cached working proxies if on a blocked datacenter IP)
+    for p_opt in proxy_options:
+        proxies_dict = {"https": p_opt, "http": p_opt} if p_opt else None
+        for cand in candidates:
+            try:
+                r = cffi_requests.get(
+                    cand,
+                    headers={'User-Agent': DEFAULT_UA, 'Range': 'bytes=0-65535'},
+                    proxies=proxies_dict,
+                    impersonate="chrome",
+                    timeout=8,
+                    verify=False
+                )
+                if r.status_code not in (200, 206):
+                    continue
+                ctype = r.headers.get('Content-Type', '') or r.headers.get('content-type', '')
                 if 'text/html' in ctype:
                     continue
-                first_chunk_data = resp.read()
+                first_chunk_data = r.content
                 if not first_chunk_data:
                     continue
                 working_url = cand
-                cr = resp.headers.get('Content-Range', '')
+                working_proxy = p_opt
+                if p_opt:
+                    record_working_proxy(p_opt)
+                cr = r.headers.get('Content-Range', '') or r.headers.get('content-range', '')
                 if '/' in cr:
                     total_part = cr.split('/')[-1].strip()
                     if total_part.isdigit():
                         total_size = int(total_part)
-                elif total_size <= 0 and resp.headers.get('Content-Length', '').isdigit():
-                    total_size = int(resp.headers['Content-Length'])
+                elif total_size <= 0:
+                    cl_hdr = r.headers.get('Content-Length', '') or r.headers.get('content-length', '')
+                    if str(cl_hdr).isdigit():
+                        total_size = int(cl_hdr)
                 break
-        except Exception as e:
-            print(f"Candidate probe failed ({cand[:55]}...): {e}")
-            continue
+            except Exception as e:
+                continue
+        if working_url:
+            break
 
     if not working_url:
         raise Exception("All stream URL candidates returned 403 or timed out.")
 
-    # If file is tiny or server didn't provide total_size, stream sequentially
+    proxies_dict = {"https": working_proxy, "http": working_proxy} if working_proxy else None
+
     if total_size <= 262144:
-        req = urllib.request.Request(working_url, headers={'User-Agent': DEFAULT_UA})
-        with urllib.request.urlopen(req, context=SSL_CTX, timeout=30) as resp, open(target_path, 'wb') as f:
-            while chunk := resp.read(131072):
-                f.write(chunk)
-                if progress_cb:
-                    progress_cb(len(chunk))
+        r = cffi_requests.get(working_url, headers={'User-Agent': DEFAULT_UA}, proxies=proxies_dict, impersonate="chrome", timeout=35, verify=False)
+        with open(target_path, 'wb') as f:
+            f.write(r.content)
+        if progress_cb:
+            progress_cb(len(r.content))
         return True
 
     with open(target_path, 'wb') as f:
@@ -1021,7 +1101,6 @@ def download_stream_parallel(candidates, expected_size, target_path, progress_cb
     if remaining <= 0:
         return True
 
-    # Split remaining bytes into parallel Range chunks (max ~2.5MB per chunk, up to num_chunks concurrent)
     chunk_size = max(524288, min(2621440, (remaining + num_chunks - 1) // num_chunks))
     ranges = []
     cur = start_offset
@@ -1035,29 +1114,28 @@ def download_stream_parallel(candidates, expected_size, target_path, progress_cb
     def fetch_part(rng):
         s, e = rng
         last_err = None
-        # Try working_url first, then remaining candidates if a chunk hits rate limit
-        try_list = [working_url] + [c for c in candidates if c != working_url]
-        for url_cand in try_list:
-            for attempt in range(2):
-                try:
-                    req = urllib.request.Request(
-                        url_cand,
-                        headers={'User-Agent': DEFAULT_UA, 'Range': f'bytes={s}-{e}'}
-                    )
-                    with urllib.request.urlopen(req, context=SSL_CTX, timeout=25) as resp:
-                        pos = s
-                        while part := resp.read(131072):
-                            with file_lock:
-                                with open(target_path, 'r+b') as wf:
-                                    wf.seek(pos)
-                                    wf.write(part)
-                            pos += len(part)
-                            if progress_cb:
-                                progress_cb(len(part))
+        for attempt in range(3):
+            try:
+                r = cffi_requests.get(
+                    working_url,
+                    headers={'User-Agent': DEFAULT_UA, 'Range': f'bytes={s}-{e}'},
+                    proxies=proxies_dict,
+                    impersonate="chrome",
+                    timeout=30,
+                    verify=False
+                )
+                if r.status_code in (200, 206) and r.content:
+                    with file_lock:
+                        with open(target_path, 'r+b') as wf:
+                            wf.seek(s)
+                            wf.write(r.content)
+                    if progress_cb:
+                        progress_cb(len(r.content))
                     return True
-                except Exception as err:
-                    last_err = err
-                    time.sleep(0.2)
+                last_err = f"HTTP {r.status_code}"
+            except Exception as err:
+                last_err = err
+            time.sleep(0.25)
         raise Exception(f"Chunk {s}-{e} failed: {last_err}")
 
     with ThreadPoolExecutor(max_workers=min(num_chunks, len(ranges))) as pool:
@@ -1273,7 +1351,8 @@ def execute_download_job(job_id, url, format_id):
                             v_size,
                             v_temp,
                             on_chunk_bytes,
-                            6
+                            6,
+                            meta.get('proxy_url')
                         )
                         fa = pool.submit(
                             download_stream_parallel,
@@ -1281,7 +1360,8 @@ def execute_download_job(job_id, url, format_id):
                             a_size,
                             a_temp,
                             on_chunk_bytes,
-                            4
+                            4,
+                            meta.get('proxy_url')
                         )
                         fv.result()
                         fa.result()
@@ -1417,9 +1497,9 @@ def diag():
             probe_results["raw_vr_status"] = {"error": str(e)}
     return jsonify({
         "status": "ok",
-        "version": "2.3.0-turbo",
+        "version": "2.4.0-turbo",
         "ytdlp_version": yt_dlp.version.__version__,
-        "engines": ["innertube_android_vr_direct", "client_assisted_cors_companion", "invidious_companion_parallel", "ytdlp_visionos_parallel"],
+        "engines": ["browser_cors_parallel_range", "proxy_pool_invidious_companion", "innertube_android_vr_direct"],
         "ffmpeg": get_ffmpeg(),
         "probe": probe_results
     })
@@ -1441,24 +1521,32 @@ def get_formats():
     if not vid_id:
         return jsonify({"success": False, "error": "Invalid YouTube link. Please check the URL and try again."})
 
-    # If the browser pre-fetched Invidious companion JSON via CORS, keep it as a fallback AFTER checking server-side InnerTube VR
-    # (because server-side InnerTube VR generates googlevideo URLs bound to the server's own IP!)
+    # If the browser pre-fetched Invidious companion JSON via CORS, parse and cache immediately!
     client_inv_raw = request.form.get('client_inv') or ((request.json or {}).get('client_inv') if request.is_json else None)
-    parsed_client_inv = None
     if client_inv_raw:
         try:
             inv_obj = json.loads(client_inv_raw) if isinstance(client_inv_raw, str) else client_inv_raw
             parsed_client_inv = parse_invidious_payload(inv_obj, vid_id, "https://yt.chocolatemoo53.com")
+            if parsed_client_inv and parsed_client_inv.get('formats'):
+                save_meta_cache(vid_id, parsed_client_inv)
+                return jsonify({
+                    "success": True,
+                    "video_id": vid_id,
+                    "title": parsed_client_inv.get('title'),
+                    "author": parsed_client_inv.get('author'),
+                    "duration": parsed_client_inv.get('duration'),
+                    "duration_string": parsed_client_inv.get('duration_string'),
+                    "thumbnail": parsed_client_inv.get('thumbnail'),
+                    "formats": parsed_client_inv.get('formats', []),
+                    "audio_formats": parsed_client_inv.get('audio_formats', []),
+                    "engine": "client_cors_companion",
+                    "elapsed_ms": int((time.time() - t0) * 1000)
+                })
         except Exception as e:
             print(f"client_inv parse notice: {e}")
 
     try:
         meta = extract_metadata_fast(url)
-        if not meta and parsed_client_inv:
-            meta = parsed_client_inv
-            save_meta_cache(vid_id, meta)
-        elif meta and parsed_client_inv and meta.get('stream_map'):
-            _merge_invidious_into_cache(vid_id, parsed_client_inv)
         if meta and meta.get('formats'):
             return jsonify({
                 "success": True,
@@ -1538,6 +1626,79 @@ def download_video():
         return jsonify({"success": False, "error": f"Download failed: {str(e)}"})
 
     return jsonify({"success": False, "error": "Download failed unexpectedly."})
+
+
+@app.route('/api/mux', methods=['POST'])
+def mux_uploaded_streams():
+    """
+    Fast stream-copy mux endpoint for browser-downloaded CORS video & audio blobs.
+    Completes in ~0.2s using FFmpeg -c copy without any datacenter IP requests.
+    """
+    cleanup_downloads()
+    ffmpeg_exe = get_ffmpeg()
+    title = request.form.get('title') or 'YouTube_Video'
+    video_id = request.form.get('video_id') or str(int(time.time()))
+    resolution = (request.form.get('resolution') or 'HD').replace(' ', '_')
+    mode = request.form.get('mode') or 'video'
+
+    safe_title = sanitize_filename(title, f"video_{video_id}")
+    job_id = uuid.uuid4().hex[:10]
+
+    v_file = request.files.get('video')
+    a_file = request.files.get('audio')
+
+    v_temp = os.path.join(DOWNLOADS_DIR, f"mux_v_{job_id}.mp4")
+    a_temp = os.path.join(DOWNLOADS_DIR, f"mux_a_{job_id}.m4a")
+
+    try:
+        if mode == 'audio_mp3':
+            if not a_file:
+                return jsonify({"success": False, "error": "Missing audio stream."}), 400
+            a_file.save(a_temp)
+            out_filename = f"{safe_title}_{video_id}.mp3"
+            out_file = os.path.join(DOWNLOADS_DIR, out_filename)
+            cmd = [ffmpeg_exe, '-y', '-i', a_temp, '-vn', '-c:a', 'libmp3lame', '-q:a', '2', '-threads', '0', out_file]
+            proc = subprocess.run(cmd, capture_output=True, timeout=90)
+            if proc.returncode != 0:
+                raise Exception(f"MP3 mux failed: {proc.stderr.decode('utf-8', errors='ignore')[:180]}")
+            return jsonify({
+                "success": True,
+                "filename": out_filename,
+                "download_url": f"/files/{quote(out_filename)}"
+            })
+
+        if not v_file:
+            return jsonify({"success": False, "error": "Missing video stream."}), 400
+        v_file.save(v_temp)
+        out_filename = f"{safe_title}_{resolution}_{video_id}.mp4"
+        out_file = os.path.join(DOWNLOADS_DIR, out_filename)
+
+        if a_file:
+            a_file.save(a_temp)
+            cmd = [ffmpeg_exe, '-y', '-i', v_temp, '-i', a_temp, '-c:v', 'copy', '-c:a', 'copy', '-movflags', '+faststart', out_file]
+            proc = subprocess.run(cmd, capture_output=True, timeout=90)
+            if proc.returncode != 0:
+                cmd_fb = [ffmpeg_exe, '-y', '-i', v_temp, '-i', a_temp, '-c:v', 'copy', '-c:a', 'aac', '-movflags', '+faststart', out_file]
+                proc2 = subprocess.run(cmd_fb, capture_output=True, timeout=90)
+                if proc2.returncode != 0:
+                    raise Exception(f"FFmpeg mux error: {proc2.stderr.decode('utf-8', errors='ignore')[:180]}")
+        else:
+            os.replace(v_temp, out_file)
+
+        return jsonify({
+            "success": True,
+            "filename": out_filename,
+            "download_url": f"/files/{quote(out_filename)}"
+        })
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
+    finally:
+        for tmp in (v_temp, a_temp):
+            if os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except Exception:
+                    pass
 
 
 @app.route('/files/<path:filename>')
