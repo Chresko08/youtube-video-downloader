@@ -4,45 +4,189 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>YouTube Video Downloader</title>
+    <title>YouTube Video Downloader — Fast HD MP4 & MP3</title>
+    <meta name="description" content="Download YouTube videos in 4K, 1080p 60fps, 720p HD MP4 and MP3/M4A audio at high speed.">
     <link rel="stylesheet" href="/static/styles.css">
-    <link href="https://fonts.googleapis.com/css2?family=Roboto:wght@400;700&display=swap" rel="stylesheet">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet">
 </head>
 
-<body>
-    <button id="theme-toggle" class="theme-toggle" aria-label="Toggle dark mode">
-        <span class="sun-icon">☀️</span>
-        <span class="moon-icon">🌙</span>
-    </button>
-
-    <div class="container">
-        <h1>YouTube Video Downloader</h1>
-        <form id="download-form">
-            <input type="text" id="url" name="url" placeholder="Enter YouTube video link" required>
-            <div class="button-container">
-                <button type="button" class="btn" id="get-formats-btn">Get Available Qualities</button>
+<body class="dark-mode">
+    <header class="navbar">
+        <div class="nav-inner">
+            <div class="brand">
+                <span class="brand-icon" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor">
+                        <path d="M23.498 6.186a3.016 3.016 0 0 0-2.122-2.136C19.505 3.545 12 3.545 12 3.545s-7.505 0-9.377.505A3.017 3.017 0 0 0 .502 6.186C0 8.07 0 12 0 12s0 3.93.502 5.814a3.016 3.016 0 0 0 2.122 2.136c1.871.505 9.376.505 9.376.505s7.505 0 9.377-.505a3.015 3.015 0 0 0 2.122-2.136C24 15.93 24 12 24 12s0-3.93-.502-5.814zM9.545 15.568V8.432L15.818 12l-6.273 3.568z"/>
+                    </svg>
+                </span>
+                <span class="brand-text">YT<span class="brand-accent">Turbo</span></span>
+                <span class="version-pill">v2.0</span>
             </div>
-        </form>
 
-        <div id="formats-container" class="formats-container" style="display: none;">
-            <h3>Select Quality</h3>
-            <div id="formats-list" class="formats-list"></div>
+            <button id="theme-toggle" class="theme-toggle" aria-label="Toggle color theme" title="Toggle Dark/Light Mode">
+                <span class="sun-icon">☀️</span>
+                <span class="moon-icon">🌙</span>
+            </button>
         </div>
+    </header>
 
-        <div id="loading" class="loading">
-            <div class="spinner"></div>
-            <p id="loading-text">Processing...</p>
-        </div>
-        <div id="message" class="message"></div>
-    </div>
+    <main class="main-wrapper">
+        <section class="hero-card container">
+            <div class="hero-header">
+                <div class="status-badge">
+                    <span class="pulse-dot"></span>
+                    Multi-Thread Turbo Engine Ready
+                </div>
+                <h1>YouTube Video Downloader</h1>
+                <p class="subtitle">Paste any YouTube video or Shorts link to download in Full HD 60fps MP4 or studio-quality MP3/M4A.</p>
+            </div>
+
+            <form id="download-form" class="search-form" novalidate>
+                <div class="input-group">
+                    <span class="input-icon" aria-hidden="true">🔗</span>
+                    <input
+                        type="url"
+                        id="url"
+                        name="url"
+                        placeholder="Paste YouTube link here (e.g. https://youtu.be/...)"
+                        autocomplete="off"
+                        spellcheck="false"
+                        required
+                    >
+                    <button type="button" id="clear-btn" class="icon-action-btn" title="Clear link" style="display: none;" aria-label="Clear URL">✕</button>
+                    <button type="button" id="paste-btn" class="paste-btn" title="Paste from clipboard">Paste</button>
+                </div>
+                <button type="submit" class="btn btn-primary" id="get-formats-btn">
+                    <span class="btn-label">Get Available Qualities</span>
+                    <span class="btn-arrow">→</span>
+                </button>
+            </form>
+
+            <!-- Loading State for Fetching Formats -->
+            <div id="loading" class="loading-box" style="display: none;">
+                <div class="spinner"></div>
+                <div class="loading-info">
+                    <p id="loading-text" class="loading-title">Fetching available qualities...</p>
+                    <p class="loading-sub">Racing parallel extractors for fastest response</p>
+                </div>
+            </div>
+
+            <!-- Real-Time Download Progress Panel -->
+            <div id="progress-panel" class="progress-panel" style="display: none;">
+                <div class="progress-header">
+                    <div class="progress-stage-wrap">
+                        <span class="spinner spinner-sm"></span>
+                        <span id="progress-stage" class="progress-stage">Initializing multi-chunk download...</span>
+                    </div>
+                    <div class="progress-metrics">
+                        <span id="progress-speed" class="metric-pill"></span>
+                        <span id="progress-percent" class="progress-percent">0%</span>
+                    </div>
+                </div>
+                <div class="progress-track">
+                    <div id="progress-fill" class="progress-fill" style="width: 0%;"></div>
+                </div>
+            </div>
+
+            <!-- Alert / Completion Message Box -->
+            <div id="message" class="message-box" style="display: none;"></div>
+
+            <!-- Video Preview & Formats Section -->
+            <div id="formats-container" class="formats-container" style="display: none;">
+                <div id="video-preview" class="video-preview">
+                    <div class="thumb-wrapper">
+                        <img id="video-thumb" src="" alt="Video thumbnail" loading="lazy">
+                        <span id="video-duration" class="duration-badge"></span>
+                    </div>
+                    <div class="video-meta">
+                        <h2 id="video-title" class="video-title"></h2>
+                        <div class="video-submeta">
+                            <span id="video-author" class="author-badge"></span>
+                            <span id="extract-speed" class="speed-badge"></span>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="tabs-bar" role="tablist">
+                    <button type="button" class="tab-btn active" id="tab-video" data-tab="video" role="tab" aria-selected="true">
+                        🎬 Video (MP4)
+                        <span id="video-count" class="tab-count">0</span>
+                    </button>
+                    <button type="button" class="tab-btn" id="tab-audio" data-tab="audio" role="tab" aria-selected="false">
+                        🎵 Audio (MP3 / M4A)
+                        <span id="audio-count" class="tab-count">0</span>
+                    </button>
+                </div>
+
+                <h3>Select Quality</h3>
+                <div id="formats-list" class="formats-list"></div>
+                <div id="audio-formats-list" class="formats-list" style="display: none;"></div>
+            </div>
+        </section>
+
+        <section class="features-strip">
+            <div class="feature-card">
+                <span class="feature-icon">⚡</span>
+                <div>
+                    <h4>8x Parallel Chunks</h4>
+                    <p>Simultaneous video & audio range streams with instant stream-copy muxing.</p>
+                </div>
+            </div>
+            <div class="feature-card">
+                <span class="feature-icon">🎯</span>
+                <div>
+                    <h4>Up to 4K & 1080p60</h4>
+                    <p>Full HD 60fps H.264 MP4 and studio-grade M4A/MP3 audio tracks.</p>
+                </div>
+            </div>
+            <div class="feature-card">
+                <span class="feature-icon">🛡️</span>
+                <div>
+                    <h4>Zero Config & Private</h4>
+                    <p>No login or extensions required. Automatic server cache cleanup.</p>
+                </div>
+            </div>
+        </section>
+    </main>
+
+    <footer class="footer">
+        <p>Created by <strong>Shubham Srivastava</strong> © 2026</p>
+        <p>Powered by Multi-Engine Parallel Stream Architecture</p>
+    </footer>
+
     <script>
-        // Theme toggle functionality
         const themeToggle = document.getElementById('theme-toggle');
         const body = document.body;
+        const urlInput = document.getElementById('url');
+        const clearBtn = document.getElementById('clear-btn');
+        const pasteBtn = document.getElementById('paste-btn');
+        const downloadForm = document.getElementById('download-form');
+        const getFormatsBtn = document.getElementById('get-formats-btn');
 
-        // Check for saved theme preference or default to light mode
-        const currentTheme = localStorage.getItem('theme') || 'light';
-        body.classList.add(currentTheme + '-mode');
+        const loadingBox = document.getElementById('loading');
+        const loadingText = document.getElementById('loading-text');
+        const progressPanel = document.getElementById('progress-panel');
+        const progressStage = document.getElementById('progress-stage');
+        const progressSpeed = document.getElementById('progress-speed');
+        const progressPercent = document.getElementById('progress-percent');
+        const progressFill = document.getElementById('progress-fill');
+        const messageBox = document.getElementById('message');
+
+        const formatsContainer = document.getElementById('formats-container');
+        const formatsList = document.getElementById('formats-list');
+        const audioFormatsList = document.getElementById('audio-formats-list');
+        const tabVideoBtn = document.getElementById('tab-video');
+        const tabAudioBtn = document.getElementById('tab-audio');
+
+        let activePollTimer = null;
+        let isDownloading = false;
+
+        // Theme initialization
+        const savedTheme = localStorage.getItem('theme') || 'dark';
+        body.classList.remove('light-mode', 'dark-mode');
+        body.classList.add(savedTheme + '-mode');
 
         themeToggle.addEventListener('click', () => {
             if (body.classList.contains('light-mode')) {
@@ -54,21 +198,97 @@
             }
         });
 
-        document.getElementById('get-formats-btn').addEventListener('click', function () {
+        function updateInputButtons() {
+            const hasVal = urlInput.value.trim().length > 0;
+            clearBtn.style.display = hasVal ? 'inline-flex' : 'none';
+        }
+
+        urlInput.addEventListener('input', updateInputButtons);
+
+        clearBtn.addEventListener('click', () => {
+            urlInput.value = '';
+            updateInputButtons();
+            urlInput.focus();
+        });
+
+        pasteBtn.addEventListener('click', async () => {
+            try {
+                const text = await navigator.clipboard.readText();
+                if (text) {
+                    urlInput.value = text.trim();
+                    updateInputButtons();
+                    getFormats();
+                }
+            } catch (err) {
+                urlInput.focus();
+            }
+        });
+
+        downloadForm.addEventListener('submit', (e) => {
+            e.preventDefault();
             getFormats();
         });
 
+        getFormatsBtn.addEventListener('click', (e) => {
+            e.preventDefault();
+            getFormats();
+        });
+
+        tabVideoBtn.addEventListener('click', () => switchTab('video'));
+        tabAudioBtn.addEventListener('click', () => switchTab('audio'));
+
+        function switchTab(tab) {
+            if (tab === 'video') {
+                tabVideoBtn.classList.add('active');
+                tabAudioBtn.classList.remove('active');
+                tabVideoBtn.setAttribute('aria-selected', 'true');
+                tabAudioBtn.setAttribute('aria-selected', 'false');
+                formatsList.style.display = 'grid';
+                audioFormatsList.style.display = 'none';
+            } else {
+                tabAudioBtn.classList.add('active');
+                tabVideoBtn.classList.remove('active');
+                tabAudioBtn.setAttribute('aria-selected', 'true');
+                tabVideoBtn.setAttribute('aria-selected', 'false');
+                formatsList.style.display = 'none';
+                audioFormatsList.style.display = 'grid';
+            }
+        }
+
+        function formatBytes(bytes) {
+            if (!bytes || bytes <= 0) return '';
+            const mb = bytes / (1024 * 1024);
+            if (mb >= 1024) {
+                return `~${(mb / 1024).toFixed(2)} GB`;
+            }
+            return `~${mb.toFixed(1)} MB`;
+        }
+
+        function showMessage(msg, type = 'error') {
+            messageBox.className = `message-box message-${type}`;
+            messageBox.textContent = msg;
+            messageBox.style.display = 'block';
+        }
+
         function getFormats() {
-            const url = document.getElementById('url').value;
+            const url = urlInput.value.trim();
             if (!url) {
-                alert("Please enter a URL");
+                showMessage('Please paste a valid YouTube video URL first.', 'error');
+                urlInput.focus();
                 return;
             }
 
-            document.getElementById('loading').style.display = 'flex';
-            document.getElementById('loading-text').textContent = "Fetching formats...";
-            document.getElementById('message').style.display = 'none';
-            document.getElementById('formats-container').style.display = 'none';
+            if (activePollTimer) {
+                clearInterval(activePollTimer);
+                activePollTimer = null;
+            }
+
+            loadingBox.style.display = 'flex';
+            loadingText.textContent = 'Extracting available video & audio streams...';
+            progressPanel.style.display = 'none';
+            messageBox.style.display = 'none';
+            formatsContainer.style.display = 'none';
+            getFormatsBtn.disabled = true;
 
             const formData = new FormData();
             formData.append('url', url);
@@ -78,142 +298,248 @@
                 body: formData,
             })
                 .then(async response => {
-                    let data;
-                    const contentType = response.headers.get("content-type");
-                    if (contentType && contentType.indexOf("application/json") !== -1) {
-                        data = await response.json();
+                    const contentType = response.headers.get('content-type') || '';
+                    if (contentType.includes('application/json')) {
+                        const data = await response.json();
                         if (!response.ok) throw new Error(data.error || `Server Error ${response.status}`);
                         return data;
-                    } else {
-                        throw new Error(`Server returned ${response.status} ${response.statusText}`);
                     }
+                    throw new Error(`Server returned ${response.status} ${response.statusText}`);
                 })
                 .then(data => {
-                    document.getElementById('loading').style.display = 'none';
+                    loadingBox.style.display = 'none';
+                    getFormatsBtn.disabled = false;
                     if (data.success) {
-                        displayFormats(data.formats);
+                        renderVideoPreview(data);
+                        displayFormats(data.formats || [], data.audio_formats || []);
                     } else {
-                        showMessage(`Error: ${data.error}`);
+                        showMessage(`Error: ${data.error}`, 'error');
                     }
                 })
                 .catch(error => {
-                    document.getElementById('loading').style.display = 'none';
-                    if (error.message.includes('Failed to fetch')) {
-                        showMessage(`Error: Network connection lost or server is unreachable. Please verify the backend is running.`);
+                    loadingBox.style.display = 'none';
+                    getFormatsBtn.disabled = false;
+                    if (error.message && error.message.includes('Failed to fetch')) {
+                        showMessage('Error: Network connection lost or server is unreachable. Please verify the backend is running.', 'error');
                     } else {
-                        showMessage(`Error: ${error.message || error}`);
+                        showMessage(`Error: ${error.message || error}`, 'error');
                     }
                 });
         }
 
-        function displayFormats(formats) {
-            const list = document.getElementById('formats-list');
-            list.innerHTML = '';
+        function renderVideoPreview(data) {
+            const preview = document.getElementById('video-preview');
+            const thumb = document.getElementById('video-thumb');
+            const durationBadge = document.getElementById('video-duration');
+            const titleEl = document.getElementById('video-title');
+            const authorEl = document.getElementById('video-author');
+            const speedEl = document.getElementById('extract-speed');
 
-            if (formats.length === 0) {
-                list.innerHTML = '<p>No video formats found.</p>';
-                document.getElementById('formats-container').style.display = 'block';
-                return;
+            if (data.thumbnail) {
+                thumb.src = data.thumbnail;
+                thumb.style.display = 'block';
+            } else {
+                thumb.style.display = 'none';
             }
 
-            formats.forEach(fmt => {
-                const item = document.createElement('div');
-                item.className = 'format-item';
+            durationBadge.textContent = data.duration_string || '';
+            durationBadge.style.display = data.duration_string ? 'inline-block' : 'none';
 
-                const info = document.createElement('span');
-                let sizeText = '';
-                if (fmt.filesize > 0) {
-                    const mb = (fmt.filesize / (1024 * 1024)).toFixed(1);
-                    sizeText = ` (~${mb} MB)`;
-                }
-                info.textContent = `${fmt.resolution} (${fmt.ext})${sizeText}`;
-
-                const btn = document.createElement('button');
-                btn.className = 'btn btn-sm';
-                btn.textContent = 'Download';
-                btn.onclick = () => downloadVideo(fmt.format_id);
-
-                item.appendChild(info);
-                item.appendChild(btn);
-                list.appendChild(item);
-            });
-
-            document.getElementById('formats-container').style.display = 'block';
+            titleEl.textContent = data.title || 'YouTube Video';
+            authorEl.textContent = data.author ? `📺 ${data.author}` : '';
+            speedEl.textContent = data.elapsed_ms ? `⚡ ${(data.elapsed_ms / 1000).toFixed(1)}s` : '';
+            preview.style.display = 'flex';
         }
 
-        function downloadVideo(formatId) {
-            document.getElementById('loading').style.display = 'flex';
-            document.getElementById('loading-text').textContent = "Downloading & processing on server (may take 5-15s)...";
-            document.getElementById('message').style.display = 'none';
+        function createFormatRow(fmt) {
+            const item = document.createElement('div');
+            item.className = 'format-item';
 
-            const url = document.getElementById('url').value;
+            const left = document.createElement('div');
+            left.className = 'format-meta';
+
+            const resSpan = document.createElement('span');
+            resSpan.className = 'format-res';
+            resSpan.textContent = fmt.resolution;
+
+            const badgeSpan = document.createElement('span');
+            const isHigh = (fmt.height && fmt.height >= 720) || fmt.ext === 'mp3';
+            badgeSpan.className = `quality-badge ${isHigh ? 'badge-hd' : 'badge-sd'}`;
+            badgeSpan.textContent = fmt.badge || fmt.note || fmt.ext.toUpperCase();
+
+            const extSpan = document.createElement('span');
+            extSpan.className = 'ext-pill';
+            extSpan.textContent = (fmt.ext || 'mp4').toUpperCase();
+
+            const sizeSpan = document.createElement('span');
+            sizeSpan.className = 'format-size';
+            sizeSpan.textContent = formatBytes(fmt.filesize);
+
+            left.appendChild(resSpan);
+            left.appendChild(badgeSpan);
+            left.appendChild(extSpan);
+            if (fmt.filesize > 0) {
+                left.appendChild(sizeSpan);
+            }
+
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'btn btn-download btn-sm';
+            btn.innerHTML = `<span>Download</span> <span class="dl-icon">⬇</span>`;
+            btn.onclick = () => downloadVideo(fmt.format_id, fmt.resolution);
+
+            item.appendChild(left);
+            item.appendChild(btn);
+            return item;
+        }
+
+        function displayFormats(videoFormats, audioFormats) {
+            formatsList.innerHTML = '';
+            audioFormatsList.innerHTML = '';
+
+            document.getElementById('video-count').textContent = videoFormats.length;
+            document.getElementById('audio-count').textContent = audioFormats.length;
+
+            if (videoFormats.length === 0) {
+                formatsList.innerHTML = '<p class="empty-msg">No video formats found.</p>';
+            } else {
+                videoFormats.forEach(fmt => {
+                    formatsList.appendChild(createFormatRow(fmt));
+                });
+            }
+
+            if (audioFormats.length === 0) {
+                audioFormatsList.innerHTML = '<p class="empty-msg">No audio-only formats available.</p>';
+            } else {
+                audioFormats.forEach(fmt => {
+                    audioFormatsList.appendChild(createFormatRow(fmt));
+                });
+            }
+
+            switchTab('video');
+            formatsContainer.style.display = 'block';
+        }
+
+        function triggerBrowserSave(downloadUrl, filename) {
+            const tempLink = document.createElement('a');
+            tempLink.href = downloadUrl;
+            tempLink.download = filename || 'video.mp4';
+            tempLink.style.display = 'none';
+            document.body.appendChild(tempLink);
+            tempLink.click();
+            setTimeout(() => tempLink.remove(), 1000);
+        }
+
+        function renderDownloadSuccess(data) {
+            progressPanel.style.display = 'none';
+            loadingBox.style.display = 'none';
+
+            messageBox.className = 'message-box message-success';
+            messageBox.innerHTML = '';
+
+            const textP = document.createElement('p');
+            textP.style.marginBottom = '12px';
+            textP.innerHTML = `✅ <strong>Download Complete!</strong> Your file is saving automatically. If it didn't start, click below:`;
+
+            const a = document.createElement('a');
+            a.href = data.download_url;
+            a.download = data.filename;
+            a.className = 'btn btn-success-dl';
+            a.textContent = `📥 Save File (${data.filename})`;
+
+            messageBox.appendChild(textP);
+            messageBox.appendChild(a);
+            messageBox.style.display = 'block';
+
+            triggerBrowserSave(data.download_url, data.filename);
+        }
+
+        function setDownloadButtonsDisabled(disabled) {
+            isDownloading = disabled;
+            document.querySelectorAll('.btn-download').forEach(b => {
+                b.disabled = disabled;
+            });
+        }
+
+        function downloadVideo(formatId, label = '') {
+            if (isDownloading) return;
+            setDownloadButtonsDisabled(true);
+
+            if (activePollTimer) {
+                clearInterval(activePollTimer);
+                activePollTimer = null;
+            }
+
+            messageBox.style.display = 'none';
+            loadingBox.style.display = 'none';
+
+            progressFill.style.width = '4%';
+            progressPercent.textContent = '4%';
+            progressSpeed.textContent = '';
+            progressStage.textContent = `Starting ${label || ''} turbo download...`;
+            progressPanel.style.display = 'block';
+            progressPanel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+
+            const url = urlInput.value.trim();
             const formData = new FormData();
             formData.append('url', url);
             formData.append('format_id', formatId);
 
-            fetch('/download', {
+            fetch('/start-download', {
                 method: 'POST',
                 body: formData,
             })
                 .then(async response => {
-                    let data;
-                    const contentType = response.headers.get("content-type");
-                    if (contentType && contentType.indexOf("application/json") !== -1) {
-                        data = await response.json();
-                        if (!response.ok) throw new Error(data.error || `Server Error ${response.status}`);
-                        return data;
-                    } else {
-                        throw new Error(`Server returned ${response.status} ${response.statusText}`);
+                    const data = await response.json();
+                    if (!response.ok || !data.success) {
+                        throw new Error(data.error || `Server Error ${response.status}`);
                     }
+                    return data;
                 })
-                .then(data => {
-                    document.getElementById('loading').style.display = 'none';
-                    if (data.success) {
-                        const messageDiv = document.getElementById('message');
-                        messageDiv.innerHTML = `<p style="margin-bottom: 10px;">✅ <strong>Download Complete!</strong> If your download didn't start automatically, click below:</p>`;
-                        
-                        const a = document.createElement('a');
-                        a.href = data.download_url;
-                        a.download = data.filename;
-                        a.className = 'btn';
-                        a.style.display = 'inline-block';
-                        a.style.textDecoration = 'none';
-                        a.textContent = `📥 Save Video (${data.filename})`;
-                        
-                        messageDiv.appendChild(a);
-                        messageDiv.style.display = 'block';
+                .then(startData => {
+                    const jobId = startData.job_id;
+                    activePollTimer = setInterval(async () => {
+                        try {
+                            const r = await fetch(`/progress/${jobId}`);
+                            if (!r.ok) return;
+                            const st = await r.json();
+                            if (!st.success) return;
 
-                        // Trigger auto download
-                        document.body.appendChild(a.cloneNode(true));
-                        a.click();
-                    } else {
-                        showMessage(`Error: ${data.error}`);
-                        document.getElementById('formats-container').style.display = 'block';
-                    }
+                            const pct = Math.max(4, Math.min(100, st.progress || 0));
+                            progressFill.style.width = `${pct}%`;
+                            progressPercent.textContent = `${pct}%`;
+                            if (st.stage) {
+                                progressStage.textContent = st.stage;
+                            }
+                            if (st.speed_bps && st.speed_bps > 0) {
+                                const mbps = (st.speed_bps / (1024 * 1024)).toFixed(1);
+                                progressSpeed.textContent = `${mbps} MB/s`;
+                            }
+
+                            if (st.status === 'completed' && st.download_url) {
+                                clearInterval(activePollTimer);
+                                activePollTimer = null;
+                                setDownloadButtonsDisabled(false);
+                                renderDownloadSuccess(st);
+                            } else if (st.status === 'error') {
+                                clearInterval(activePollTimer);
+                                activePollTimer = null;
+                                setDownloadButtonsDisabled(false);
+                                progressPanel.style.display = 'none';
+                                showMessage(`Error: ${st.error || 'Download failed'}`, 'error');
+                            }
+                        } catch (pollErr) {
+                            // Keep polling smoothly across transient network blips
+                        }
+                    }, 350);
                 })
                 .catch(error => {
-                    document.getElementById('loading').style.display = 'none';
-                    document.getElementById('formats-container').style.display = 'block';
-                    if (error.message.includes('Failed to fetch')) {
-                        showMessage(`Error: Network connection lost or server is unreachable. Please verify the backend is running.`);
-                    } else {
-                        showMessage(`Error: ${error.message || error}`);
-                    }
+                    setDownloadButtonsDisabled(false);
+                    progressPanel.style.display = 'none';
+                    showMessage(`Error: ${error.message || error}`, 'error');
                 });
         }
-
-        function showMessage(msg) {
-            const messageDiv = document.getElementById('message');
-            messageDiv.textContent = msg;
-            messageDiv.style.display = 'block';
-        }
     </script>
-
-    <footer class="footer">
-        <p>Created by <strong>Shubham Srivastava</strong> © 2024</p>
-        <p>Improved using AI: Google Antigravity (Google DeepMind)</p>
-        <p class="last-updated">Last updated: November 30, 2025</p>
-    </footer>
 </body>
 
 </html>

@@ -3,28 +3,42 @@ import yt_dlp
 import os
 import time
 import re
+import ssl
+import uuid
 import urllib.request
 import urllib.parse
-import http.cookiejar
 import json
-import hashlib
 import subprocess
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import quote
 
 app = Flask(__name__)
 
-DOWNLOADS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'downloads')
-if not os.path.exists(DOWNLOADS_DIR):
-    os.makedirs(DOWNLOADS_DIR, exist_ok=True)
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DOWNLOADS_DIR = os.path.join(BASE_DIR, 'downloads')
+STATE_DIR = os.path.join(DOWNLOADS_DIR, '.state')
+os.makedirs(DOWNLOADS_DIR, exist_ok=True)
+os.makedirs(STATE_DIR, exist_ok=True)
 
-DEFAULT_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+DEFAULT_UA = (
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+    'AppleWebKit/537.36 (KHTML, like Gecko) '
+    'Chrome/124.0.0.0 Safari/537.36'
+)
 
-INVIDIOUS_INSTANCES = [
-    "https://invidious.f5.si",
-    "https://invidious.nerdvpn.de",
-    "https://inv.nadeko.net",
-    "https://invidious.tiekoetter.com"
+SSL_CTX = ssl._create_unverified_context()
+
+# Primary fast Invidious instances (no PoW gates, companion-backed VISIONOS+pot streams)
+PRIMARY_INVIDIOUS_INSTANCES = [
+    "https://yt.chocolatemoo53.com",
 ]
+
+_MEM_META_CACHE = {}
+_MEM_CACHE_LOCK = threading.Lock()
+_DYNAMIC_INVIDIOUS_CACHE = {"instances": [], "fetched_at": 0}
+_EXTRACTOR_POOL = ThreadPoolExecutor(max_workers=8)
+
 
 def get_ffmpeg():
     import shutil
@@ -37,13 +51,14 @@ def get_ffmpeg():
     except Exception:
         return 'ffmpeg'
 
+
 def extract_video_id(url):
+    if not url:
+        return None
+    url = url.strip()
     patterns = [
-        r'(?:v=|\/)([0-9A-Za-z_-]{11}).*',
-        r'(?:embed\/)([0-9A-Za-z_-]{11})',
-        r'(?:watch\?v=)([0-9A-Za-z_-]{11})',
-        r'youtu\.be\/([0-9A-Za-z_-]{11})',
-        r'shorts\/([0-9A-Za-z_-]{11})'
+        r'(?:v=|\/videos\/|embed\/|youtu\.be\/|\/v\/|\/e\/|watch\?v=|&v=|shorts\/|live\/)([0-9A-Za-z_-]{11})',
+        r'^([0-9A-Za-z_-]{11})$'
     ]
     for pattern in patterns:
         m = re.search(pattern, url)
@@ -51,253 +66,1138 @@ def extract_video_id(url):
             return m.group(1)
     return None
 
-def build_format_selector(format_id):
-    if not format_id:
-        return 'bestvideo+bestaudio/best'
-    fid = str(format_id).strip()
-    if fid.isdigit():
-        return f'{fid}+bestaudio/{fid}+140/{fid}+ba/{fid}'
-    height_match = fid.rstrip('pP')
-    if height_match.isdigit():
-        h = int(height_match)
-        return f'bestvideo[height<={h}]+bestaudio/best[height<={h}]/best'
-    return f'{fid}+bestaudio/{fid}'
+
+def format_duration(seconds):
+    if not seconds or not isinstance(seconds, (int, float)) or seconds <= 0:
+        return ""
+    seconds = int(seconds)
+    h = seconds // 3600
+    m = (seconds % 3600) // 60
+    s = seconds % 60
+    if h > 0:
+        return f"{h}:{m:02d}:{s:02d}"
+    return f"{m}:{s:02d}"
+
+
+def sanitize_filename(title, fallback="video"):
+    if not title:
+        return fallback
+    cleaned = re.sub(r'[\\/*?:"<>|\r\n\t]+', '', str(title)).strip()
+    cleaned = re.sub(r'\s+', ' ', cleaned)
+    return cleaned[:90].strip() or fallback
+
+
+def _atomic_write_json(path, data):
+    tmp_path = f"{path}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        with open(tmp_path, 'w', encoding='utf-8') as f:
+            json.dump(data, f)
+        os.replace(tmp_path, path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
+
+
+def _read_json(path):
+    try:
+        if os.path.exists(path):
+            with open(path, 'r', encoding='utf-8') as f:
+                return json.load(f)
+    except Exception:
+        pass
+    return None
+
+
+def save_meta_cache(video_id, meta):
+    if not video_id or not meta:
+        return
+    meta['cached_at'] = time.time()
+    with _MEM_CACHE_LOCK:
+        _MEM_META_CACHE[video_id] = meta
+    cache_path = os.path.join(STATE_DIR, f"meta_{video_id}.json")
+    _atomic_write_json(cache_path, meta)
+
+
+def get_meta_cache(video_id, max_age=1200):
+    if not video_id:
+        return None
+    now = time.time()
+    with _MEM_CACHE_LOCK:
+        mem = _MEM_META_CACHE.get(video_id)
+        if mem and (now - mem.get('cached_at', 0) < max_age):
+            return mem
+    cache_path = os.path.join(STATE_DIR, f"meta_{video_id}.json")
+    disk = _read_json(cache_path)
+    if disk and (now - disk.get('cached_at', 0) < max_age):
+        with _MEM_CACHE_LOCK:
+            _MEM_META_CACHE[video_id] = disk
+        return disk
+    return None
+
+
+def update_job_state(job_id, **kwargs):
+    job_path = os.path.join(STATE_DIR, f"job_{job_id}.json")
+    state = _read_json(job_path) or {
+        "job_id": job_id,
+        "status": "starting",
+        "progress": 0,
+        "stage": "Initializing download...",
+        "downloaded_bytes": 0,
+        "total_bytes": 0,
+        "speed_bps": 0,
+        "filename": None,
+        "download_url": None,
+        "error": None,
+        "updated_at": time.time()
+    }
+    state.update(kwargs)
+    state["updated_at"] = time.time()
+    _atomic_write_json(job_path, state)
+    return state
+
+
+def get_job_state(job_id):
+    if not job_id or not re.match(r'^[a-zA-Z0-9_-]+$', job_id):
+        return None
+    job_path = os.path.join(STATE_DIR, f"job_{job_id}.json")
+    return _read_json(job_path)
+
 
 def cleanup_downloads():
     now = time.time()
     try:
         if os.path.exists(DOWNLOADS_DIR):
+            files = []
             for filename in os.listdir(DOWNLOADS_DIR):
+                if filename == '.state':
+                    continue
                 file_path = os.path.join(DOWNLOADS_DIR, filename)
                 if os.path.isfile(file_path):
-                    if os.stat(file_path).st_mtime < now - 3600:
-                        os.remove(file_path)
+                    mtime = os.stat(file_path).st_mtime
+                    if mtime < now - 1800:
+                        try:
+                            os.remove(file_path)
+                        except Exception:
+                            pass
+                    else:
+                        files.append((mtime, file_path))
+            # Keep at most 15 recent files to protect Render ephemeral disk
+            if len(files) > 15:
+                files.sort(key=lambda x: x[0])
+                for _, old_fp in files[:-15]:
+                    try:
+                        os.remove(old_fp)
+                    except Exception:
+                        pass
+
+        if os.path.exists(STATE_DIR):
+            for filename in os.listdir(STATE_DIR):
+                file_path = os.path.join(STATE_DIR, filename)
+                if os.path.isfile(file_path):
+                    if os.stat(file_path).st_mtime < now - 1800:
+                        try:
+                            os.remove(file_path)
+                        except Exception:
+                            pass
     except Exception as e:
         print(f"Cleanup error: {e}")
 
-def fetch_invidious_data(video_id):
-    for inst in INVIDIOUS_INSTANCES:
+
+def get_invidious_instances():
+    now = time.time()
+    instances = list(PRIMARY_INVIDIOUS_INSTANCES)
+    if now - _DYNAMIC_INVIDIOUS_CACHE["fetched_at"] < 1800 and _DYNAMIC_INVIDIOUS_CACHE["instances"]:
+        for u in _DYNAMIC_INVIDIOUS_CACHE["instances"]:
+            if u not in instances:
+                instances.append(u)
+        return instances
+
+    try:
+        req = urllib.request.Request(
+            "https://api.invidious.io/instances.json",
+            headers={'User-Agent': DEFAULT_UA}
+        )
+        with urllib.request.urlopen(req, context=SSL_CTX, timeout=3.5) as resp:
+            data = json.loads(resp.read().decode('utf-8', errors='ignore'))
+            dyn = []
+            for _, info in data:
+                if isinstance(info, dict) and info.get('type') == 'https' and info.get('api'):
+                    uri = info.get('uri', '').rstrip('/')
+                    if uri and uri not in dyn:
+                        dyn.append(uri)
+            _DYNAMIC_INVIDIOUS_CACHE["instances"] = dyn
+            _DYNAMIC_INVIDIOUS_CACHE["fetched_at"] = now
+            for u in dyn:
+                if u not in instances:
+                    instances.append(u)
+    except Exception:
+        pass
+    return instances
+
+
+def _build_proxy_candidates(stream_url, instance_base=None):
+    """Return ordered list of candidate URLs: direct googlevideo, companion issuer proxy, instance proxy."""
+    if not stream_url:
+        return []
+    candidates = [stream_url]
+    try:
+        parsed = urllib.parse.urlparse(stream_url)
+        qs = urllib.parse.parse_qs(parsed.query)
+        issuer = qs.get('issuer', [None])[0]
+        if issuer and issuer != parsed.netloc:
+            comp_url = urllib.parse.urlunparse((
+                'https', issuer, parsed.path, parsed.params, parsed.query, parsed.fragment
+            ))
+            if comp_url not in candidates:
+                candidates.append(comp_url)
+        if instance_base:
+            inst_host = urllib.parse.urlparse(instance_base).netloc
+            if inst_host and inst_host != parsed.netloc:
+                inst_url = urllib.parse.urlunparse((
+                    'https', inst_host, parsed.path, parsed.params, parsed.query, parsed.fragment
+                ))
+                if inst_url not in candidates:
+                    candidates.append(inst_url)
+    except Exception:
+        pass
+    return candidates
+
+
+def _quality_badge(height, fps=30):
+    fps_str = f" {int(fps)}fps" if fps and int(fps) > 30 else ""
+    if height >= 2160:
+        return f"4K UHD{fps_str}"
+    if height >= 1440:
+        return f"2K QHD{fps_str}"
+    if height >= 1080:
+        return f"Full HD{fps_str}"
+    if height >= 720:
+        return f"HD{fps_str}"
+    return f"SD{fps_str}"
+
+
+def extract_via_invidious(video_id):
+    if not video_id:
+        return None
+
+    def try_instance(inst):
+        req = urllib.request.Request(
+            f"{inst}/api/v1/videos/{video_id}",
+            headers={'User-Agent': DEFAULT_UA}
+        )
+        with urllib.request.urlopen(req, context=SSL_CTX, timeout=5.0) as resp:
+            raw = resp.read().decode('utf-8', errors='ignore')
+            if not raw.strip().startswith('{'):
+                return None
+            data = json.loads(raw)
+            if 'adaptiveFormats' in data or 'formatStreams' in data:
+                return inst, data
+        return None
+
+    chosen_inst = None
+    inv_data = None
+    # Try primary companion-backed instance immediately without waiting for directory lookup
+    for inst in PRIMARY_INVIDIOUS_INSTANCES:
         try:
-            req = urllib.request.Request(
-                f"{inst}/api/v1/videos/{video_id}",
-                headers={'User-Agent': DEFAULT_UA}
-            )
-            with urllib.request.urlopen(req, timeout=6) as resp:
-                data = json.loads(resp.read().decode('utf-8'))
-                if 'adaptiveFormats' in data or 'formatStreams' in data:
-                    return data
+            res = try_instance(inst)
+            if res:
+                chosen_inst, inv_data = res
+                break
         except Exception:
             continue
-    return None
 
-class InvidiousProxyDownloader:
-    def __init__(self, instance="https://invidious.f5.si"):
-        self.instance = instance.rstrip('/')
-        self.host = urllib.parse.urlparse(instance).netloc
-        self.cj = http.cookiejar.CookieJar()
-        self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.cj))
-        self.user_agent = DEFAULT_UA
-        self.solved = False
-
-    def to_proxy_url(self, stream_url):
-        p = urllib.parse.urlparse(stream_url)
-        return urllib.parse.urlunparse(('https', self.host, p.path, p.params, p.query, p.fragment))
-
-    def ensure_authenticated(self):
-        if self.solved:
-            return
-        try:
-            req = urllib.request.Request(self.instance + '/', headers={'User-Agent': self.user_agent})
-            html = self.opener.open(req, timeout=8).read().decode('utf-8', errors='ignore')
-            m = re.search(r'<script id="anubis_challenge" type="application/json">(.*?)</script>', html, re.DOTALL)
-            if not m:
-                self.solved = True
-                return
-            chal = json.loads(m.group(1))
-            c_info = chal['challenge']
-            c_rules = chal['rules']
-            diff = int(c_rules.get('difficulty', 4))
-            target = '0' * diff
-            nonce = 0
-            while True:
-                h = hashlib.sha256((c_info['randomData'] + str(nonce)).encode('utf-8')).hexdigest()
-                if h.startswith(target):
+    if not inv_data:
+        for inst in get_invidious_instances():
+            if inst in PRIMARY_INVIDIOUS_INSTANCES:
+                continue
+            try:
+                res = try_instance(inst)
+                if res:
+                    chosen_inst, inv_data = res
                     break
-                nonce += 1
-            pass_url = f'{self.instance}/.within.website/x/cmd/anubis/api/pass-challenge?id={c_info["id"]}&response={h}&nonce={nonce}&redir=/&elapsedTime=150'
-            self.opener.open(urllib.request.Request(pass_url, headers={'User-Agent': self.user_agent}), timeout=8)
-            self.solved = True
-        except Exception as e:
-            print(f"Anubis solve notice: {e}")
+            except Exception:
+                continue
 
-    def download_stream(self, stream_url, target_path):
-        self.ensure_authenticated()
-        proxy_url = self.to_proxy_url(stream_url)
-        req = urllib.request.Request(proxy_url, headers={'User-Agent': self.user_agent})
-        with self.opener.open(req, timeout=40) as resp:
-            content_type = resp.headers.get('Content-Type', '')
-            if 'text/html' in content_type:
-                self.solved = False
-                self.ensure_authenticated()
-                req2 = urllib.request.Request(proxy_url, headers={'User-Agent': self.user_agent})
-                resp = self.opener.open(req2, timeout=40)
+    if not inv_data:
+        return None
 
-            with open(target_path, 'wb') as f:
-                while chunk := resp.read(65536):
-                    f.write(chunk)
+    adaptive = inv_data.get('adaptiveFormats', [])
+    duration = int(inv_data.get('lengthSeconds') or 0)
 
-        if not os.path.exists(target_path) or os.path.getsize(target_path) == 0:
-            raise Exception("Downloaded stream file is empty.")
+    # Find best audio streams (prefer M4A itag 140/139 for zero-reencode MP4 muxing)
+    audio_streams = []
+    for f in adaptive:
+        mime = f.get('type', '')
+        if 'audio' in mime and f.get('url'):
+            itag = str(f.get('itag', ''))
+            clen = int(f.get('clen') or 0)
+            if not clen and f.get('bitrate') and duration:
+                clen = int(duration * int(f['bitrate']) / 8)
+            is_m4a = ('mp4' in mime or itag in ('140', '139'))
+            audio_streams.append({
+                'itag': itag,
+                'url': f['url'],
+                'candidates': _build_proxy_candidates(f['url'], chosen_inst),
+                'filesize': clen,
+                'ext': 'm4a' if is_m4a else 'webm',
+                'is_m4a': is_m4a,
+                'bitrate': int(f.get('bitrate') or 128000)
+            })
 
-    def download_and_merge(self, inv_data, format_id, out_file, ffmpeg_exe):
-        adaptive = inv_data.get('adaptiveFormats', [])
-        v_fmt = None
-        if format_id:
-            v_fmt = next((f for f in adaptive if str(f.get('itag')) == str(format_id) and f.get('url')), None)
-        if not v_fmt:
-            v_fmt = next((f for f in adaptive if 'video' in f.get('type', '') and f.get('url')), None)
+    audio_streams.sort(key=lambda x: (1 if x['is_m4a'] else 0, x['bitrate']), reverse=True)
+    best_audio = audio_streams[0] if audio_streams else None
+    audio_size = best_audio['filesize'] if best_audio else 0
 
-        a_fmt = next((f for f in adaptive if 'audio' in f.get('type', '') and f.get('url')), None)
-        if not v_fmt or not v_fmt.get('url'):
-            raise Exception("No video stream found in metadata")
+    by_res = {}
+    stream_map = {}
 
-        timestamp = int(time.time())
-        out_dir = os.path.dirname(out_file)
-        v_temp = os.path.join(out_dir, f'temp_v_{timestamp}.mp4')
-        a_temp = os.path.join(out_dir, f'temp_a_{timestamp}.m4a')
+    for f in adaptive:
+        mime = f.get('type', '')
+        res = f.get('resolution')
+        if 'video' in mime and res and f.get('url'):
+            height_str = res.rstrip('pP')
+            if not height_str.isdigit():
+                continue
+            height = int(height_str)
+            itag = str(f.get('itag', res))
+            clen = int(f.get('clen') or 0)
+            if not clen and f.get('bitrate') and duration:
+                clen = int(duration * int(f['bitrate']) / 8)
+            fps = int(f.get('fps') or 30)
+            container = f.get('container') or ('mp4' if 'mp4' in mime else 'webm')
+            encoding = f.get('encoding') or mime
+            is_avc1 = ('avc1' in mime or 'h264' in str(encoding).lower() or itag in ('160', '133', '134', '135', '136', '298', '137', '299'))
+            is_mp4 = (container == 'mp4' or 'mp4' in mime)
 
-        try:
-            self.download_stream(v_fmt['url'], v_temp)
-            if a_fmt and a_fmt.get('url'):
-                self.download_stream(a_fmt['url'], a_temp)
-                cmd = [ffmpeg_exe, '-y', '-i', v_temp, '-i', a_temp, '-c:v', 'copy', '-c:a', 'aac', out_file]
-                p = subprocess.run(cmd, capture_output=True, timeout=120)
-                if p.returncode != 0:
-                    raise Exception(f"FFmpeg mux error {p.returncode}: {p.stderr.decode('utf-8', errors='ignore')[:200]}")
+            entry = {
+                'format_id': itag,
+                'resolution': f"{height}p",
+                'height': height,
+                'ext': 'mp4',
+                'raw_ext': 'mp4' if is_mp4 else 'webm',
+                'filesize': (clen + audio_size) if clen > 0 else 0,
+                'video_filesize': clen,
+                'fps': fps,
+                'badge': _quality_badge(height, fps),
+                'note': _quality_badge(height, fps),
+                'type': 'video',
+                'is_avc1': is_avc1,
+                'is_mp4': is_mp4,
+                'url': f['url'],
+                'candidates': _build_proxy_candidates(f['url'], chosen_inst),
+            }
+            stream_map[itag] = entry
+            stream_map[f"{height}p"] = entry
+
+            existing = by_res.get(height)
+            if not existing:
+                by_res[height] = entry
             else:
-                os.rename(v_temp, out_file)
-        finally:
-            if os.path.exists(v_temp):
-                try: os.remove(v_temp)
-                except Exception: pass
-            if os.path.exists(a_temp):
-                try: os.remove(a_temp)
-                except Exception: pass
+                # Prefer H.264 (avc1) MP4 for universal playback & instant stream-copy muxing
+                new_score = (2 if is_avc1 else (1 if is_mp4 else 0), fps, clen)
+                old_score = (2 if existing['is_avc1'] else (1 if existing['is_mp4'] else 0), existing['fps'], existing['video_filesize'])
+                if new_score > old_score:
+                    by_res[height] = entry
+                    stream_map[f"{height}p"] = entry
 
-        return os.path.exists(out_file) and os.path.getsize(out_file) > 0
+    formats = sorted(by_res.values(), key=lambda x: x['height'], reverse=True)
+    if not formats:
+        return None
 
-def download_with_ytdlp(url, format_id, ffmpeg_exe):
-    outtmpl = os.path.join(DOWNLOADS_DIR, '%(title)s_%(id)s.%(ext)s')
-    format_selector = build_format_selector(format_id)
+    # Clean internal keys for frontend formats array while preserving stream_map
+    public_formats = []
+    for fmt in formats:
+        public_formats.append({
+            'format_id': fmt['format_id'],
+            'resolution': fmt['resolution'],
+            'height': fmt['height'],
+            'ext': 'mp4',
+            'filesize': fmt['filesize'],
+            'fps': fmt['fps'],
+            'badge': fmt['badge'],
+            'note': fmt['note'],
+            'type': 'video'
+        })
 
+    audio_formats = []
+    if best_audio:
+        stream_map['audio_m4a'] = {
+            'format_id': 'audio_m4a',
+            'resolution': 'Audio M4A',
+            'ext': 'm4a',
+            'filesize': best_audio['filesize'],
+            'video_filesize': best_audio['filesize'],
+            'type': 'audio_m4a',
+            'url': best_audio['url'],
+            'candidates': best_audio['candidates'],
+            'is_m4a': best_audio['is_m4a']
+        }
+        stream_map['audio_mp3'] = {
+            'format_id': 'audio_mp3',
+            'resolution': 'Audio MP3',
+            'ext': 'mp3',
+            'filesize': best_audio['filesize'],
+            'video_filesize': best_audio['filesize'],
+            'type': 'audio_mp3',
+            'url': best_audio['url'],
+            'candidates': best_audio['candidates'],
+            'is_m4a': best_audio['is_m4a']
+        }
+        audio_formats = [
+            {
+                'format_id': 'audio_mp3',
+                'resolution': 'MP3 Audio',
+                'ext': 'mp3',
+                'filesize': best_audio['filesize'],
+                'badge': '192 kbps',
+                'note': 'Universal MP3 Audio',
+                'type': 'audio'
+            },
+            {
+                'format_id': 'audio_m4a',
+                'resolution': 'M4A Audio',
+                'ext': 'm4a',
+                'filesize': best_audio['filesize'],
+                'badge': 'Fast AAC',
+                'note': 'Original Studio Audio (Instant)',
+                'type': 'audio'
+            }
+        ]
+
+    return {
+        'engine': 'invidious_companion',
+        'instance': chosen_inst,
+        'video_id': video_id,
+        'title': inv_data.get('title') or f"YouTube Video ({video_id})",
+        'author': inv_data.get('author') or 'YouTube Channel',
+        'duration': duration,
+        'duration_string': format_duration(duration),
+        'thumbnail': f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
+        'formats': public_formats,
+        'audio_formats': audio_formats,
+        'stream_map': stream_map,
+        'best_audio': best_audio
+    }
+
+
+def extract_via_ytdlp(url, video_id=None):
+    ffmpeg_exe = get_ffmpeg()
     ydl_opts = {
-        'format': format_selector,
-        'outtmpl': outtmpl,
-        'merge_output_format': 'mp4',
-        'ffmpeg_location': ffmpeg_exe,
+        'quiet': True,
+        'no_warnings': True,
         'noplaylist': True,
-        'socket_timeout': 30,
+        'socket_timeout': 8,
         'nocheckcertificate': True,
-        'ignoreerrors': False,
-        'no_warnings': False,
-        'js_runtimes': {'node': {}},
+        'ffmpeg_location': ffmpeg_exe,
         'extractor_args': {
             'youtube': {
-                'player_client': ['web_embedded', 'android', 'ios', 'tv_simply', 'mweb'],
-                'player_skip': ['webpage']
+                'player_client': ['visionos'],
+                'fetch_pot': ['never']
             }
         },
     }
+    cookies_env = os.environ.get('YOUTUBE_COOKIES') or os.environ.get('YTDLP_COOKIES_PATH')
+    if cookies_env and os.path.exists(cookies_env):
+        ydl_opts['cookiefile'] = cookies_env
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info_dict = ydl.extract_info(url, download=True)
-        filename = None
-        requested = info_dict.get('requested_downloads')
-        if requested:
-            for req_item in requested:
-                fp = req_item.get('filepath')
-                if fp and os.path.exists(fp):
-                    filename = os.path.basename(fp)
-                    break
+        info = ydl.extract_info(url, download=False)
+        if not info:
+            return None
 
-        if not filename:
-            video_title = ydl.prepare_filename(info_dict)
-            candidate = os.path.basename(video_title)
-            base, _ = os.path.splitext(candidate)
-            for ext in ['.mp4', '.mkv', '.webm']:
-                candidate_path = os.path.join(DOWNLOADS_DIR, base + ext)
-                if os.path.exists(candidate_path):
-                    filename = base + ext
-                    break
-            if not filename and os.path.exists(os.path.join(DOWNLOADS_DIR, candidate)):
-                filename = candidate
+        vid = video_id or info.get('id') or extract_video_id(url)
+        duration = int(info.get('duration') or 0)
+        raw_formats = info.get('formats', [])
 
-        if filename and os.path.exists(os.path.join(DOWNLOADS_DIR, filename)):
-            return filename
-    return None
+        audio_streams = []
+        for f in raw_formats:
+            if f.get('vcodec') == 'none' and f.get('acodec') not in (None, 'none') and f.get('url'):
+                proto = f.get('protocol', '')
+                if 'm3u8' in proto:
+                    continue
+                ext = f.get('ext', 'm4a')
+                fsize = int(f.get('filesize') or f.get('filesize_approx') or 0)
+                if not fsize and f.get('tbr') and duration:
+                    fsize = int(duration * f['tbr'] * 128)
+                is_m4a = (ext == 'm4a' or 'mp4a' in str(f.get('acodec', '')))
+                audio_streams.append({
+                    'itag': str(f.get('format_id')),
+                    'url': f['url'],
+                    'candidates': [f['url']],
+                    'filesize': fsize,
+                    'ext': 'm4a' if is_m4a else ext,
+                    'is_m4a': is_m4a,
+                    'bitrate': int((f.get('abr') or f.get('tbr') or 128) * 1000)
+                })
 
-def download_with_pytubefix(url, format_id, ffmpeg_exe):
-    from pytubefix import YouTube
-    for client in ['ANDROID', 'WEB']:
-        try:
-            yt = YouTube(url, client=client)
-            title = yt.title or f"video_{int(time.time())}"
-            safe_title = re.sub(r'[\\/*?:\'\"<>|]', '', title)[:100].strip() or f"video_{int(time.time())}"
-            timestamp = int(time.time())
-            out_filename = f"{safe_title}_{timestamp}.mp4"
-            out_file = os.path.join(DOWNLOADS_DIR, out_filename)
+        audio_streams.sort(key=lambda x: (1 if x['is_m4a'] else 0, x['bitrate']), reverse=True)
+        best_audio = audio_streams[0] if audio_streams else None
+        audio_size = best_audio['filesize'] if best_audio else 0
 
-            stream = None
-            if format_id and str(format_id).isdigit():
-                try:
-                    stream = yt.streams.get_by_itag(int(format_id))
-                except Exception:
-                    pass
-            if not stream and format_id:
-                itag_map = {
-                    '401': '2160p', '400': '1440p', '399': '1080p', '398': '720p',
-                    '397': '480p', '396': '360p', '395': '240p', '394': '144p',
-                    '160': '144p', '133': '240p', '134': '360p', '135': '480p', '136': '720p'
+        by_res = {}
+        stream_map = {}
+
+        for f in raw_formats:
+            if f.get('vcodec') != 'none' and f.get('height') and f.get('url'):
+                proto = f.get('protocol', '')
+                if 'm3u8' in proto:
+                    continue
+                height = int(f['height'])
+                fid = str(f.get('format_id'))
+                ext = f.get('ext', 'mp4')
+                vcodec = str(f.get('vcodec', ''))
+                fps = int(f.get('fps') or 30)
+                fsize = int(f.get('filesize') or f.get('filesize_approx') or 0)
+                if not fsize and f.get('tbr') and duration:
+                    fsize = int(duration * f['tbr'] * 128)
+
+                is_avc1 = ('avc1' in vcodec or 'h264' in vcodec.lower())
+                is_mp4 = (ext == 'mp4')
+
+                entry = {
+                    'format_id': fid,
+                    'resolution': f"{height}p",
+                    'height': height,
+                    'ext': 'mp4',
+                    'raw_ext': ext,
+                    'filesize': (fsize + audio_size) if fsize > 0 else 0,
+                    'video_filesize': fsize,
+                    'fps': fps,
+                    'badge': _quality_badge(height, fps),
+                    'note': _quality_badge(height, fps),
+                    'type': 'video',
+                    'is_avc1': is_avc1,
+                    'is_mp4': is_mp4,
+                    'url': f['url'],
+                    'candidates': [f['url']],
                 }
-                target_res = itag_map.get(str(format_id), str(format_id))
-                stream = yt.streams.filter(res=target_res, mime_type='video/mp4').first() or yt.streams.filter(res=target_res).first()
+                stream_map[fid] = entry
+                stream_map[f"{height}p"] = entry
 
-            if not stream:
-                stream = yt.streams.get_highest_resolution() or yt.streams.first()
-
-            if not stream:
-                continue
-
-            if stream.is_progressive:
-                stream.download(output_path=DOWNLOADS_DIR, filename=out_filename)
-                if os.path.exists(out_file) and os.path.getsize(out_file) > 0:
-                    return out_filename
-            else:
-                temp_v = os.path.join(DOWNLOADS_DIR, f"temp_v_{timestamp}.{stream.subtype or 'mp4'}")
-                stream.download(output_path=DOWNLOADS_DIR, filename=os.path.basename(temp_v))
-
-                a_stream = yt.streams.get_audio_only()
-                if a_stream:
-                    temp_a = os.path.join(DOWNLOADS_DIR, f"temp_a_{timestamp}.{a_stream.subtype or 'm4a'}")
-                    a_stream.download(output_path=DOWNLOADS_DIR, filename=os.path.basename(temp_a))
-
-                    cmd = [ffmpeg_exe, '-y', '-i', temp_v, '-i', temp_a, '-c:v', 'copy', '-c:a', 'aac', out_file]
-                    subprocess.run(cmd, capture_output=True, timeout=120)
-                    if os.path.exists(temp_a):
-                        try: os.remove(temp_a)
-                        except Exception: pass
-                    if os.path.exists(temp_v):
-                        try: os.remove(temp_v)
-                        except Exception: pass
-                    if os.path.exists(out_file) and os.path.getsize(out_file) > 0:
-                        return out_filename
+                existing = by_res.get(height)
+                if not existing:
+                    by_res[height] = entry
                 else:
-                    os.rename(temp_v, out_file)
-                    return out_filename
+                    new_score = (2 if is_avc1 else (1 if is_mp4 else 0), fps, fsize)
+                    old_score = (2 if existing['is_avc1'] else (1 if existing['is_mp4'] else 0), existing['fps'], existing['video_filesize'])
+                    if new_score > old_score:
+                        by_res[height] = entry
+                        stream_map[f"{height}p"] = entry
+
+        formats = sorted(by_res.values(), key=lambda x: x['height'], reverse=True)
+        if not formats:
+            return None
+
+        public_formats = [
+            {
+                'format_id': fmt['format_id'],
+                'resolution': fmt['resolution'],
+                'height': fmt['height'],
+                'ext': 'mp4',
+                'filesize': fmt['filesize'],
+                'fps': fmt['fps'],
+                'badge': fmt['badge'],
+                'note': fmt['note'],
+                'type': 'video'
+            }
+            for fmt in formats
+        ]
+
+        audio_formats = []
+        if best_audio:
+            stream_map['audio_m4a'] = {
+                'format_id': 'audio_m4a',
+                'resolution': 'Audio M4A',
+                'ext': 'm4a',
+                'filesize': best_audio['filesize'],
+                'video_filesize': best_audio['filesize'],
+                'type': 'audio_m4a',
+                'url': best_audio['url'],
+                'candidates': best_audio['candidates'],
+                'is_m4a': best_audio['is_m4a']
+            }
+            stream_map['audio_mp3'] = {
+                'format_id': 'audio_mp3',
+                'resolution': 'Audio MP3',
+                'ext': 'mp3',
+                'filesize': best_audio['filesize'],
+                'video_filesize': best_audio['filesize'],
+                'type': 'audio_mp3',
+                'url': best_audio['url'],
+                'candidates': best_audio['candidates'],
+                'is_m4a': best_audio['is_m4a']
+            }
+            audio_formats = [
+                {
+                    'format_id': 'audio_mp3',
+                    'resolution': 'MP3 Audio',
+                    'ext': 'mp3',
+                    'filesize': best_audio['filesize'],
+                    'badge': '192 kbps',
+                    'note': 'Universal MP3 Audio',
+                    'type': 'audio'
+                },
+                {
+                    'format_id': 'audio_m4a',
+                    'resolution': 'M4A Audio',
+                    'ext': 'm4a',
+                    'filesize': best_audio['filesize'],
+                    'badge': 'Fast AAC',
+                    'note': 'Original Studio Audio (Instant)',
+                    'type': 'audio'
+                }
+            ]
+
+        return {
+            'engine': 'ytdlp_visionos',
+            'video_id': vid,
+            'title': info.get('title') or f"YouTube Video ({vid})",
+            'author': info.get('uploader') or info.get('channel') or 'YouTube Channel',
+            'duration': duration,
+            'duration_string': format_duration(duration),
+            'thumbnail': f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg" if vid else info.get('thumbnail'),
+            'formats': public_formats,
+            'audio_formats': audio_formats,
+            'stream_map': stream_map,
+            'best_audio': best_audio
+        }
+
+
+def _merge_invidious_into_cache(video_id, inv_res):
+    if not video_id or not inv_res or not inv_res.get('stream_map'):
+        return
+    cached = get_meta_cache(video_id)
+    if not cached:
+        save_meta_cache(video_id, inv_res)
+        return
+    if cached.get('engine') == 'invidious_companion':
+        return
+    for k, v in inv_res['stream_map'].items():
+        if k in cached.get('stream_map', {}):
+            for cand in v.get('candidates', []):
+                if cand not in cached['stream_map'][k]['candidates']:
+                    cached['stream_map'][k]['candidates'].append(cand)
+        else:
+            cached['stream_map'][k] = v
+    if inv_res.get('best_audio') and cached.get('best_audio'):
+        for cand in inv_res['best_audio'].get('candidates', []):
+            if cand not in cached['best_audio']['candidates']:
+                cached['best_audio']['candidates'].append(cand)
+    save_meta_cache(video_id, cached)
+
+
+def extract_metadata_fast(url):
+    video_id = extract_video_id(url)
+    if video_id:
+        cached = get_meta_cache(video_id)
+        if cached and cached.get('formats'):
+            return cached
+
+    # Race Invidious Companion (datacenter-safe VISIONOS+pot) and yt-dlp (visionos) without waiting on slower thread!
+    futures = {}
+    inv_fut = None
+    if video_id:
+        inv_fut = _EXTRACTOR_POOL.submit(extract_via_invidious, video_id)
+        futures[inv_fut] = 'invidious'
+    ytdlp_fut = _EXTRACTOR_POOL.submit(extract_via_ytdlp, url, video_id)
+    futures[ytdlp_fut] = 'ytdlp'
+
+    winner = None
+    try:
+        for fut in as_completed(futures, timeout=10):
+            name = futures[fut]
+            try:
+                res = fut.result()
+                if res and res.get('formats'):
+                    winner = res
+                    break
+            except Exception as e:
+                print(f"Parallel extractor {name} notice: {e}")
+    except Exception as e:
+        print(f"Extractor race timeout/error: {e}")
+
+    if winner and video_id:
+        save_meta_cache(video_id, winner)
+        if inv_fut and winner.get('engine') != 'invidious_companion':
+            inv_fut.add_done_callback(
+                lambda f: _merge_invidious_into_cache(video_id, f.result()) if not f.cancelled() and not f.exception() else None
+            )
+        return winner
+
+    if not winner and video_id:
+        # Fallback: pytubefix ANDROID
+        try:
+            from pytubefix import YouTube
+            yt = YouTube(url, client='ANDROID')
+            duration = int(yt.length or 0)
+            formats = []
+            stream_map = {}
+            seen = set()
+            for s in yt.streams.filter(progressive=True):
+                if s.resolution and s.resolution not in seen:
+                    seen.add(s.resolution)
+                    h = int(s.resolution.rstrip('p'))
+                    fid = str(s.itag)
+                    entry = {
+                        'format_id': fid,
+                        'resolution': s.resolution,
+                        'height': h,
+                        'ext': 'mp4',
+                        'raw_ext': 'mp4',
+                        'filesize': s.filesize or 0,
+                        'video_filesize': s.filesize or 0,
+                        'fps': getattr(s, 'fps', 30) or 30,
+                        'badge': _quality_badge(h, getattr(s, 'fps', 30)),
+                        'note': 'Progressive MP4',
+                        'type': 'video',
+                        'progressive': True,
+                        'url': s.url,
+                        'candidates': [s.url]
+                    }
+                    formats.append(entry)
+                    stream_map[fid] = entry
+                    stream_map[s.resolution] = entry
+            if formats:
+                formats.sort(key=lambda x: x['height'], reverse=True)
+                winner = {
+                    'engine': 'pytubefix',
+                    'video_id': video_id,
+                    'title': yt.title or f"YouTube Video ({video_id})",
+                    'author': yt.author or 'YouTube Channel',
+                    'duration': duration,
+                    'duration_string': format_duration(duration),
+                    'thumbnail': f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
+                    'formats': formats,
+                    'audio_formats': [],
+                    'stream_map': stream_map,
+                    'best_audio': None
+                }
         except Exception as e:
-            print(f"pytubefix ({client}) attempt failed: {e}")
+            print(f"pytubefix fallback error: {e}")
+
+    if winner and video_id:
+        save_meta_cache(video_id, winner)
+    return winner
+
+
+def download_stream_parallel(candidates, expected_size, target_path, progress_cb=None, num_chunks=6):
+    """
+    High-speed multi-connection HTTP Range downloader with automatic candidate failover.
+    Probes candidates in order to find the first responding with 200/206, then downloads chunks in parallel.
+    """
+    if not candidates:
+        raise Exception("No stream URL candidates available.")
+
+    working_url = None
+    total_size = int(expected_size or 0)
+
+    # Probe first 64KB to validate URL and discover content-length if unknown
+    first_chunk_data = None
+    for cand in candidates:
+        try:
+            req = urllib.request.Request(
+                cand,
+                headers={'User-Agent': DEFAULT_UA, 'Range': 'bytes=0-65535'}
+            )
+            with urllib.request.urlopen(req, context=SSL_CTX, timeout=10) as resp:
+                ctype = resp.headers.get('Content-Type', '')
+                if 'text/html' in ctype:
+                    continue
+                first_chunk_data = resp.read()
+                if not first_chunk_data:
+                    continue
+                working_url = cand
+                cr = resp.headers.get('Content-Range', '')
+                if '/' in cr:
+                    total_part = cr.split('/')[-1].strip()
+                    if total_part.isdigit():
+                        total_size = int(total_part)
+                elif total_size <= 0 and resp.headers.get('Content-Length', '').isdigit():
+                    total_size = int(resp.headers['Content-Length'])
+                break
+        except Exception as e:
+            print(f"Candidate probe failed ({cand[:55]}...): {e}")
             continue
-    return None
+
+    if not working_url:
+        raise Exception("All stream URL candidates returned 403 or timed out.")
+
+    # If file is tiny or server didn't provide total_size, stream sequentially
+    if total_size <= 262144:
+        req = urllib.request.Request(working_url, headers={'User-Agent': DEFAULT_UA})
+        with urllib.request.urlopen(req, context=SSL_CTX, timeout=30) as resp, open(target_path, 'wb') as f:
+            while chunk := resp.read(131072):
+                f.write(chunk)
+                if progress_cb:
+                    progress_cb(len(chunk))
+        return True
+
+    with open(target_path, 'wb') as f:
+        f.truncate(total_size)
+        if first_chunk_data:
+            f.seek(0)
+            f.write(first_chunk_data)
+
+    start_offset = len(first_chunk_data) if first_chunk_data else 0
+    if progress_cb and start_offset > 0:
+        progress_cb(start_offset)
+
+    remaining = total_size - start_offset
+    if remaining <= 0:
+        return True
+
+    # Split remaining bytes into parallel Range chunks (max ~2.5MB per chunk, up to num_chunks concurrent)
+    chunk_size = max(524288, min(2621440, (remaining + num_chunks - 1) // num_chunks))
+    ranges = []
+    cur = start_offset
+    while cur < total_size:
+        end = min(total_size - 1, cur + chunk_size - 1)
+        ranges.append((cur, end))
+        cur = end + 1
+
+    file_lock = threading.Lock()
+
+    def fetch_part(rng):
+        s, e = rng
+        last_err = None
+        # Try working_url first, then remaining candidates if a chunk hits rate limit
+        try_list = [working_url] + [c for c in candidates if c != working_url]
+        for url_cand in try_list:
+            for attempt in range(2):
+                try:
+                    req = urllib.request.Request(
+                        url_cand,
+                        headers={'User-Agent': DEFAULT_UA, 'Range': f'bytes={s}-{e}'}
+                    )
+                    with urllib.request.urlopen(req, context=SSL_CTX, timeout=25) as resp:
+                        pos = s
+                        while part := resp.read(131072):
+                            with file_lock:
+                                with open(target_path, 'r+b') as wf:
+                                    wf.seek(pos)
+                                    wf.write(part)
+                            pos += len(part)
+                            if progress_cb:
+                                progress_cb(len(part))
+                    return True
+                except Exception as err:
+                    last_err = err
+                    time.sleep(0.2)
+        raise Exception(f"Chunk {s}-{e} failed: {last_err}")
+
+    with ThreadPoolExecutor(max_workers=min(num_chunks, len(ranges))) as pool:
+        futures = [pool.submit(fetch_part, r) for r in ranges]
+        for fut in as_completed(futures):
+            fut.result()
+
+    return os.path.exists(target_path) and os.path.getsize(target_path) > 0
+
+
+def execute_download_job(job_id, url, format_id):
+    t_start = time.time()
+    ffmpeg_exe = get_ffmpeg()
+    video_id = extract_video_id(url)
+
+    try:
+        update_job_state(
+            job_id,
+            status="fetching",
+            progress=4,
+            stage="Locating high-speed media streams..."
+        )
+        meta = extract_metadata_fast(url)
+        if not meta or not meta.get('stream_map'):
+            raise Exception("Could not extract media streams for this video.")
+
+        # Ensure we also have Invidious companion backup candidates in case ytdlp URLs are IP-bound on cloud
+        stream_map = meta['stream_map']
+        fid_key = str(format_id or '').strip()
+        target_fmt = stream_map.get(fid_key)
+        if not target_fmt and fid_key.endswith('p'):
+            target_fmt = stream_map.get(fid_key)
+        if not target_fmt:
+            # Pick highest resolution video format by default
+            first_pub = meta['formats'][0]
+            target_fmt = stream_map.get(first_pub['format_id']) or stream_map.get(first_pub['resolution'])
+
+        # Lazy fallback builder in case initial candidates hit datacenter 403 before background invidious finishes
+        def ensure_invidious_candidates():
+            if not video_id:
+                return False
+            inv_meta = extract_via_invidious(video_id)
+            if inv_meta and inv_meta.get('stream_map'):
+                _merge_invidious_into_cache(video_id, inv_meta)
+                inv_fmt = inv_meta['stream_map'].get(fid_key) or inv_meta['stream_map'].get(target_fmt.get('resolution'))
+                if inv_fmt:
+                    for c in inv_fmt.get('candidates', []):
+                        if c not in target_fmt['candidates']:
+                            target_fmt['candidates'].append(c)
+                if inv_meta.get('best_audio') and meta.get('best_audio'):
+                    for c in inv_meta['best_audio'].get('candidates', []):
+                        if c not in meta['best_audio']['candidates']:
+                            meta['best_audio']['candidates'].append(c)
+                return True
+            return False
+
+        safe_title = sanitize_filename(meta.get('title'), f"video_{video_id or int(time.time())}")
+        fmt_type = target_fmt.get('type', 'video')
+        res_label = target_fmt.get('resolution', 'video').replace(' ', '_')
+
+        # Case 1: Audio-only download (MP3 or M4A)
+        if fmt_type in ('audio_m4a', 'audio_mp3'):
+            ext = 'mp3' if fmt_type == 'audio_mp3' else 'm4a'
+            out_filename = f"{safe_title}_{video_id}.{ext}"
+            out_file = os.path.join(DOWNLOADS_DIR, out_filename)
+            temp_audio = os.path.join(DOWNLOADS_DIR, f"temp_a_{job_id}.m4a")
+
+            total_bytes = int(target_fmt.get('filesize') or 0)
+            downloaded = [0]
+            dl_lock = threading.Lock()
+
+            def on_audio_bytes(n):
+                with dl_lock:
+                    downloaded[0] += n
+                    cur = downloaded[0]
+                elapsed = max(0.1, time.time() - t_start)
+                spd = int(cur / elapsed)
+                pct = min(88, 10 + int((cur / total_bytes) * 78)) if total_bytes > 0 else 50
+                update_job_state(
+                    job_id,
+                    status="downloading",
+                    progress=pct,
+                    stage=f"Downloading audio stream ({cur / (1024*1024):.1f} MB)...",
+                    downloaded_bytes=cur,
+                    total_bytes=total_bytes,
+                    speed_bps=spd
+                )
+
+            try:
+                try:
+                    download_stream_parallel(
+                        target_fmt['candidates'],
+                        total_bytes,
+                        temp_audio,
+                        progress_cb=on_audio_bytes,
+                        num_chunks=4
+                    )
+                except Exception:
+                    if ensure_invidious_candidates():
+                        downloaded[0] = 0
+                        download_stream_parallel(
+                            target_fmt['candidates'],
+                            total_bytes,
+                            temp_audio,
+                            progress_cb=on_audio_bytes,
+                            num_chunks=4
+                        )
+                    else:
+                        raise
+                update_job_state(
+                    job_id,
+                    status="merging",
+                    progress=92,
+                    stage=f"Finalizing {ext.upper()} audio container..."
+                )
+                if ext == 'm4a' and target_fmt.get('is_m4a', True):
+                    cmd = [ffmpeg_exe, '-y', '-i', temp_audio, '-c', 'copy', '-movflags', '+faststart', out_file]
+                    res = subprocess.run(cmd, capture_output=True, timeout=60)
+                    if res.returncode != 0:
+                        os.replace(temp_audio, out_file)
+                else:
+                    cmd = [ffmpeg_exe, '-y', '-i', temp_audio, '-vn', '-c:a', 'libmp3lame', '-q:a', '2', '-threads', '0', out_file]
+                    res = subprocess.run(cmd, capture_output=True, timeout=120)
+                    if res.returncode != 0:
+                        raise Exception(f"Audio conversion failed: {res.stderr.decode('utf-8', errors='ignore')[:200]}")
+            finally:
+                if os.path.exists(temp_audio):
+                    try:
+                        os.remove(temp_audio)
+                    except Exception:
+                        pass
+
+            if os.path.exists(out_file) and os.path.getsize(out_file) > 0:
+                update_job_state(
+                    job_id,
+                    status="completed",
+                    progress=100,
+                    stage="Download complete!",
+                    filename=out_filename,
+                    download_url=f"/files/{quote(out_filename)}"
+                )
+                return out_filename
+            raise Exception("Output audio file was empty.")
+
+        # Case 2: Video + Audio parallel download & zero-reencode FFmpeg mux
+        out_filename = f"{safe_title}_{res_label}_{video_id}.mp4"
+        out_file = os.path.join(DOWNLOADS_DIR, out_filename)
+        if os.path.exists(out_file) and os.path.getsize(out_file) > 100000:
+            update_job_state(
+                job_id,
+                status="completed",
+                progress=100,
+                stage="Ready from instant cache!",
+                filename=out_filename,
+                download_url=f"/files/{quote(out_filename)}"
+            )
+            return out_filename
+
+        v_size = int(target_fmt.get('video_filesize') or 0)
+        best_audio = meta.get('best_audio')
+        a_size = int(best_audio.get('filesize') or 0) if (best_audio and not target_fmt.get('progressive')) else 0
+        total_bytes = v_size + a_size
+
+        v_temp = os.path.join(DOWNLOADS_DIR, f"temp_v_{job_id}.{target_fmt.get('raw_ext', 'mp4')}")
+        a_temp = os.path.join(DOWNLOADS_DIR, f"temp_a_{job_id}.{best_audio.get('ext', 'm4a') if best_audio else 'm4a'}")
+
+        downloaded = [0]
+        dl_lock = threading.Lock()
+        last_update_time = [0.0]
+
+        def on_chunk_bytes(n):
+            with dl_lock:
+                downloaded[0] += n
+                cur = downloaded[0]
+                now = time.time()
+                if now - last_update_time[0] < 0.2 and cur < total_bytes:
+                    return
+                last_update_time[0] = now
+
+            elapsed = max(0.1, time.time() - t_start)
+            spd = int(cur / elapsed)
+            pct = min(90, 8 + int((cur / total_bytes) * 82)) if total_bytes > 0 else 55
+            mb_cur = cur / (1024 * 1024)
+            mb_tot = total_bytes / (1024 * 1024) if total_bytes > 0 else 0
+            stage_txt = (
+                f"Downloading {target_fmt.get('resolution')} video & audio ({mb_cur:.1f} / {mb_tot:.1f} MB)..."
+                if mb_tot > 0 else f"Downloading {target_fmt.get('resolution')} stream ({mb_cur:.1f} MB)..."
+            )
+            update_job_state(
+                job_id,
+                status="downloading",
+                progress=pct,
+                stage=stage_txt,
+                downloaded_bytes=cur,
+                total_bytes=total_bytes,
+                speed_bps=spd
+            )
+
+        try:
+            update_job_state(
+                job_id,
+                status="downloading",
+                progress=8,
+                stage=f"Starting multi-threaded {target_fmt.get('resolution')} download...",
+                total_bytes=total_bytes
+            )
+            if best_audio and not target_fmt.get('progressive'):
+                def dl_both():
+                    with ThreadPoolExecutor(max_workers=2) as pool:
+                        fv = pool.submit(
+                            download_stream_parallel,
+                            target_fmt['candidates'],
+                            v_size,
+                            v_temp,
+                            on_chunk_bytes,
+                            6
+                        )
+                        fa = pool.submit(
+                            download_stream_parallel,
+                            best_audio['candidates'],
+                            a_size,
+                            a_temp,
+                            on_chunk_bytes,
+                            4
+                        )
+                        fv.result()
+                        fa.result()
+
+                try:
+                    dl_both()
+                except Exception:
+                    if ensure_invidious_candidates():
+                        downloaded[0] = 0
+                        dl_both()
+                    else:
+                        raise
+
+                update_job_state(
+                    job_id,
+                    status="merging",
+                    progress=94,
+                    stage="Instant-muxing video & audio streams..."
+                )
+                # Fast stream-copy mux (0.2s) when audio is M4A/AAC; fallback to AAC encode only if needed
+                audio_codec = 'copy' if best_audio.get('is_m4a', True) else 'aac'
+                cmd = [
+                    ffmpeg_exe, '-y',
+                    '-i', v_temp,
+                    '-i', a_temp,
+                    '-c:v', 'copy',
+                    '-c:a', audio_codec,
+                    '-movflags', '+faststart',
+                    out_file
+                ]
+                proc = subprocess.run(cmd, capture_output=True, timeout=120)
+                if proc.returncode != 0:
+                    # Fallback with AAC transcode if container complained about stream copy
+                    cmd_fb = [
+                        ffmpeg_exe, '-y',
+                        '-i', v_temp,
+                        '-i', a_temp,
+                        '-c:v', 'copy',
+                        '-c:a', 'aac',
+                        '-movflags', '+faststart',
+                        out_file
+                    ]
+                    proc2 = subprocess.run(cmd_fb, capture_output=True, timeout=120)
+                    if proc2.returncode != 0:
+                        raise Exception(f"FFmpeg merge error: {proc2.stderr.decode('utf-8', errors='ignore')[:200]}")
+            else:
+                download_stream_parallel(
+                    target_fmt['candidates'],
+                    v_size,
+                    out_file,
+                    on_chunk_bytes,
+                    6
+                )
+        finally:
+            for tmp in (v_temp, a_temp):
+                if os.path.exists(tmp):
+                    try:
+                        os.remove(tmp)
+                    except Exception:
+                        pass
+
+        if os.path.exists(out_file) and os.path.getsize(out_file) > 0:
+            final_sz = os.path.getsize(out_file)
+            update_job_state(
+                job_id,
+                status="completed",
+                progress=100,
+                stage="Download ready!",
+                downloaded_bytes=final_sz,
+                total_bytes=final_sz,
+                filename=out_filename,
+                download_url=f"/files/{quote(out_filename)}"
+            )
+            return out_filename
+
+        raise Exception("Merged video file was empty.")
+
+    except Exception as err:
+        err_msg = str(err)
+        print(f"Job {job_id} error: {err_msg}")
+        update_job_state(
+            job_id,
+            status="error",
+            stage="Download failed",
+            error=err_msg
+        )
+        raise
+
 
 @app.route('/')
 def index():
@@ -307,209 +1207,122 @@ def index():
     response.headers['Expires'] = '0'
     return response
 
+
 @app.route('/api/diag')
 def diag():
     return jsonify({
         "status": "ok",
-        "engines": ["yt-dlp", "pytubefix", "InvidiousProxyDownloader"],
+        "version": "2.0.0-turbo",
+        "engines": ["invidious_companion_parallel", "ytdlp_visionos_parallel", "multi_chunk_range_downloader"],
         "ffmpeg": get_ffmpeg()
     })
+
 
 @app.errorhandler(Exception)
 def handle_exception(e):
     return jsonify({"success": False, "error": f"Server Error: {str(e)}"}), 500
 
-@app.route('/download', methods=['POST'])
-def download_video():
-    cleanup_downloads()
-    url = request.form.get('url')
-    if not url:
-        return jsonify({"success": False, "error": "Missing URL parameter."})
-
-    format_id = request.form.get('format_id')
-    ffmpeg_exe = get_ffmpeg()
-    vid_id = extract_video_id(url)
-    last_error = ""
-
-    # Engine 1: yt-dlp with player_skip: ['webpage'] & web_embedded/android/ios/tv_simply
-    try:
-        filename = download_with_ytdlp(url, format_id, ffmpeg_exe)
-        if filename:
-            return jsonify({
-                "success": True,
-                "filename": filename,
-                "download_url": f"/files/{quote(filename)}"
-            })
-    except Exception as ydl_err:
-        last_error += f"yt-dlp: {ydl_err} | "
-        print(f"Engine 1 (yt-dlp) failed: {ydl_err}. Trying Engine 2...")
-
-    # Engine 2: pytubefix (ANDROID client)
-    try:
-        filename = download_with_pytubefix(url, format_id, ffmpeg_exe)
-        if filename:
-            return jsonify({
-                "success": True,
-                "filename": filename,
-                "download_url": f"/files/{quote(filename)}"
-            })
-    except Exception as pt_err:
-        last_error += f"pytubefix: {pt_err} | "
-        print(f"Engine 2 (pytubefix) failed: {pt_err}. Trying Engine 3...")
-
-    # Engine 3: Invidious Proxy with Anubis solver fallback
-    if vid_id:
-        try:
-            inv_data = fetch_invidious_data(vid_id)
-            if inv_data:
-                title = inv_data.get('title', f"video_{vid_id}")
-                safe_title = re.sub(r'[\\/*?:\'\"<>|]', '', title)[:100].strip() or f"video_{vid_id}"
-                timestamp = int(time.time())
-                out_filename = f"{safe_title}_{timestamp}.mp4"
-                out_file = os.path.join(DOWNLOADS_DIR, out_filename)
-
-                downloader = InvidiousProxyDownloader()
-                if downloader.download_and_merge(inv_data, format_id, out_file, ffmpeg_exe):
-                    return jsonify({
-                        "success": True,
-                        "filename": out_filename,
-                        "download_url": f"/files/{quote(out_filename)}"
-                    })
-        except Exception as inv_err:
-            last_error += f"InvidiousProxy: {inv_err} | "
-            print(f"Engine 3 (Invidious) failed: {inv_err}")
-
-    return jsonify({"success": False, "error": f"Download failed across all engines: {last_error}"})
 
 @app.route('/get-formats', methods=['POST'])
 def get_formats():
-    url = request.form.get('url')
+    t0 = time.time()
+    url = (request.form.get('url') or (request.json or {}).get('url') if request.is_json else request.form.get('url'))
+    if not url or not url.strip():
+        return jsonify({"success": False, "error": "Please enter a valid YouTube video URL."})
+
+    vid_id = extract_video_id(url)
+    if not vid_id:
+        return jsonify({"success": False, "error": "Invalid YouTube link. Please check the URL and try again."})
+
+    try:
+        meta = extract_metadata_fast(url)
+        if meta and meta.get('formats'):
+            return jsonify({
+                "success": True,
+                "video_id": meta.get('video_id', vid_id),
+                "title": meta.get('title'),
+                "author": meta.get('author'),
+                "duration": meta.get('duration'),
+                "duration_string": meta.get('duration_string'),
+                "thumbnail": meta.get('thumbnail'),
+                "formats": meta.get('formats', []),
+                "audio_formats": meta.get('audio_formats', []),
+                "engine": meta.get('engine'),
+                "elapsed_ms": int((time.time() - t0) * 1000)
+            })
+    except Exception as e:
+        print(f"/get-formats error: {e}")
+
+    return jsonify({
+        "success": False,
+        "error": "Unable to extract video formats right now. Please verify the YouTube URL is public and try again."
+    })
+
+
+@app.route('/start-download', methods=['POST'])
+def start_download():
+    cleanup_downloads()
+    url = request.form.get('url') or ((request.json or {}).get('url') if request.is_json else None)
+    format_id = request.form.get('format_id') or ((request.json or {}).get('format_id') if request.is_json else None)
+    if not url:
+        return jsonify({"success": False, "error": "Missing YouTube URL parameter."})
+
+    job_id = uuid.uuid4().hex[:12]
+    update_job_state(
+        job_id,
+        status="starting",
+        progress=2,
+        stage="Preparing high-speed download..."
+    )
+
+    t = threading.Thread(target=execute_download_job, args=(job_id, url, format_id), daemon=True)
+    t.start()
+
+    return jsonify({
+        "success": True,
+        "job_id": job_id,
+        "progress_url": f"/progress/{job_id}"
+    })
+
+
+@app.route('/progress/<job_id>', methods=['GET'])
+def check_progress(job_id):
+    state = get_job_state(job_id)
+    if not state:
+        return jsonify({"success": False, "error": "Download job not found."}), 404
+    return jsonify({"success": True, **state})
+
+
+@app.route('/download', methods=['POST'])
+def download_video():
+    cleanup_downloads()
+    url = request.form.get('url') or ((request.json or {}).get('url') if request.is_json else None)
     if not url:
         return jsonify({"success": False, "error": "Missing URL parameter."})
 
-    # Strategy 1: yt-dlp with player_skip: ['webpage']
+    format_id = request.form.get('format_id') or ((request.json or {}).get('format_id') if request.is_json else None)
+    job_id = uuid.uuid4().hex[:12]
     try:
-        ffmpeg_exe = get_ffmpeg()
-        ydl_opts = {
-            'quiet': True,
-            'noplaylist': True,
-            'socket_timeout': 25,
-            'nocheckcertificate': True,
-            'ffmpeg_location': ffmpeg_exe,
-            'js_runtimes': {'node': {}},
-            'extractor_args': {
-                'youtube': {
-                    'player_client': ['web_embedded', 'android', 'ios', 'tv_simply', 'mweb'],
-                    'player_skip': ['webpage']
-                }
-            },
-        }
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-            formats = []
-            seen_resolutions = set()
-            for f in info.get('formats', []):
-                if f.get('vcodec') != 'none' and f.get('height'):
-                    resolution = f'{f.get("height")}p'
-                    filesize = f.get('filesize') or f.get('filesize_approx') or 0
-                    if not filesize and f.get('tbr') and info.get('duration'):
-                        filesize = int(info['duration'] * f['tbr'] * 128)
-                    fmt = {
-                        'format_id': str(f.get('format_id')),
-                        'ext': f.get('ext', 'mp4'),
-                        'resolution': resolution,
-                        'filesize': filesize,
-                        'note': f.get('format_note')
-                    }
-                    if resolution not in seen_resolutions:
-                        seen_resolutions.add(resolution)
-                        formats.append(fmt)
-                    else:
-                        for i, existing_fmt in enumerate(formats):
-                            if existing_fmt['resolution'] == resolution:
-                                if (fmt['ext'] == 'mp4' and existing_fmt['ext'] != 'mp4') or (fmt['filesize'] > existing_fmt['filesize']):
-                                    formats[i] = fmt
-                                break
-            formats.sort(key=lambda x: int(x['resolution'].replace('p', '')) if x['resolution'][:-1].isdigit() else 0, reverse=True)
-            if formats:
-                return jsonify({"success": True, "formats": formats, "title": info.get('title')})
-    except Exception as ydl_err:
-        print(f"Strategy 1 (yt-dlp) get-formats failed: {ydl_err}. Trying Strategy 2...")
+        filename = execute_download_job(job_id, url, format_id)
+        if filename:
+            return jsonify({
+                "success": True,
+                "job_id": job_id,
+                "filename": filename,
+                "download_url": f"/files/{quote(filename)}"
+            })
+    except Exception as e:
+        return jsonify({"success": False, "error": f"Download failed: {str(e)}"})
 
-    # Strategy 2: pytubefix (ANDROID)
-    try:
-        from pytubefix import YouTube
-        yt = YouTube(url, client='ANDROID')
-        formats = []
-        seen_resolutions = set()
+    return jsonify({"success": False, "error": "Download failed unexpectedly."})
 
-        for s in yt.streams.filter(progressive=True):
-            if s.resolution and s.resolution not in seen_resolutions:
-                seen_resolutions.add(s.resolution)
-                formats.append({
-                    'format_id': str(s.itag),
-                    'ext': s.subtype or 'mp4',
-                    'resolution': s.resolution,
-                    'filesize': s.filesize or 0,
-                    'note': 'Progressive'
-                })
-
-        for s in yt.streams.filter(only_video=True):
-            if s.resolution and s.resolution not in seen_resolutions:
-                seen_resolutions.add(s.resolution)
-                formats.append({
-                    'format_id': str(s.itag),
-                    'ext': s.subtype or 'mp4',
-                    'resolution': s.resolution,
-                    'filesize': s.filesize or 0,
-                    'note': f"{s.fps}fps {s.video_codec}"
-                })
-
-        formats.sort(key=lambda x: int(x['resolution'].replace('p', '')) if x['resolution'][:-1].isdigit() else 0, reverse=True)
-        if formats:
-            return jsonify({"success": True, "formats": formats, "title": yt.title})
-    except Exception as pt_err:
-        print(f"Strategy 2 (pytubefix) get-formats failed: {pt_err}. Trying Strategy 3...")
-
-    # Strategy 3: Invidious API
-    vid_id = extract_video_id(url)
-    if vid_id:
-        try:
-            inv_data = fetch_invidious_data(vid_id)
-            if inv_data:
-                formats = []
-                seen_res = set()
-                for f in inv_data.get('adaptiveFormats', []):
-                    if 'video' in f.get('type', '') and f.get('resolution'):
-                        res = f.get('resolution')
-                        clen = int(f.get('clen', 0)) if str(f.get('clen', '')).isdigit() else 0
-                        container = f.get('container', 'mp4') or 'mp4'
-                        fmt = {
-                            'format_id': str(f.get('itag', res)),
-                            'ext': container,
-                            'resolution': res,
-                            'filesize': clen,
-                            'note': f.get('encoding')
-                        }
-                        if res not in seen_res:
-                            seen_res.add(res)
-                            formats.append(fmt)
-                        else:
-                            for i, existing in enumerate(formats):
-                                if existing['resolution'] == res and (fmt['ext'] == 'mp4' or fmt['filesize'] > existing['filesize']):
-                                    formats[i] = fmt
-                                    break
-                formats.sort(key=lambda x: int(x['resolution'].replace('p', '')) if x['resolution'][:-1].isdigit() else 0, reverse=True)
-                if formats:
-                    return jsonify({"success": True, "formats": formats, "title": inv_data.get('title')})
-        except Exception as inv_err:
-            print(f"Strategy 3 (Invidious) get-formats failed: {inv_err}")
-
-    return jsonify({"success": False, "error": "Unable to extract video formats. Please verify the URL or try again."})
 
 @app.route('/files/<path:filename>')
 def serve_file(filename):
-    return send_from_directory(DOWNLOADS_DIR, filename, as_attachment=True, download_name=filename)
+    response = make_response(send_from_directory(DOWNLOADS_DIR, filename, as_attachment=True, download_name=filename))
+    response.headers['Cache-Control'] = 'public, max-age=3600'
+    return response
+
 
 if __name__ == '__main__':
-    app.run(debug=True)
+    app.run(debug=True, port=5000)
