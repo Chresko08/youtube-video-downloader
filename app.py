@@ -284,17 +284,24 @@ def extract_via_invidious(video_id):
         return None
 
     def try_instance(inst):
-        req = urllib.request.Request(
-            f"{inst}/api/v1/videos/{video_id}",
-            headers={'User-Agent': DEFAULT_UA}
-        )
-        with urllib.request.urlopen(req, context=SSL_CTX, timeout=5.0) as resp:
-            raw = resp.read().decode('utf-8', errors='ignore')
-            if not raw.strip().startswith('{'):
-                return None
-            data = json.loads(raw)
-            if 'adaptiveFormats' in data or 'formatStreams' in data:
-                return inst, data
+        api_url = f"{inst}/api/v1/videos/{video_id}"
+        raw = None
+        try:
+            from curl_cffi import requests as cffi_requests
+            r = cffi_requests.get(api_url, impersonate="chrome", timeout=7, verify=False)
+            if r.status_code == 200:
+                raw = r.text
+        except Exception:
+            pass
+        if not raw:
+            req = urllib.request.Request(api_url, headers={'User-Agent': DEFAULT_UA})
+            with urllib.request.urlopen(req, context=SSL_CTX, timeout=7.0) as resp:
+                raw = resp.read().decode('utf-8', errors='ignore')
+        if not raw or not raw.strip().startswith('{'):
+            return None
+        data = json.loads(raw)
+        if 'adaptiveFormats' in data or 'formatStreams' in data:
+            return inst, data
         return None
 
     chosen_inst = None
@@ -689,6 +696,177 @@ def _merge_invidious_into_cache(video_id, inv_res):
     save_meta_cache(video_id, cached)
 
 
+def extract_via_pytubefix_vr(url, video_id=None):
+    from pytubefix import YouTube
+    vid = video_id or extract_video_id(url)
+    for client_name in ('ANDROID_VR', 'ANDROID', 'IOS'):
+        try:
+            yt = YouTube(url, client=client_name)
+            streams = yt.streams
+            duration = int(yt.length or 0)
+
+            audio_streams = []
+            for s in streams:
+                if getattr(s, 'is_sabr', False) or not getattr(s, 'url', None):
+                    continue
+                if s.type == 'audio':
+                    itag = str(s.itag)
+                    fsize = int(getattr(s, '_filesize', 0) or 0)
+                    mime = str(s.mime_type or '')
+                    is_m4a = ('mp4' in mime or itag in ('140', '139'))
+                    abr_num = int(re.sub(r'\D', '', str(s.abr or '128')) or 128) * 1000
+                    if not fsize and duration:
+                        fsize = int(duration * abr_num / 8)
+                    audio_streams.append({
+                        'itag': itag,
+                        'url': s.url,
+                        'candidates': [s.url],
+                        'filesize': fsize,
+                        'ext': 'm4a' if is_m4a else 'webm',
+                        'is_m4a': is_m4a,
+                        'bitrate': abr_num
+                    })
+
+            audio_streams.sort(key=lambda x: (1 if x['is_m4a'] else 0, x['bitrate']), reverse=True)
+            best_audio = audio_streams[0] if audio_streams else None
+            audio_size = best_audio['filesize'] if best_audio else 0
+
+            by_res = {}
+            stream_map = {}
+
+            for s in streams:
+                if getattr(s, 'is_sabr', False) or not getattr(s, 'url', None):
+                    continue
+                # Skip itag 18 on ANDROID_VR since adaptive streams have higher quality and don't 403
+                if s.type == 'video' and s.resolution and str(s.itag) != '18':
+                    h_str = str(s.resolution).rstrip('pP')
+                    if not h_str.isdigit():
+                        continue
+                    height = int(h_str)
+                    fid = str(s.itag)
+                    mime = str(s.mime_type or '')
+                    vcodec = str(getattr(s, 'video_codec', '') or '')
+                    fps = int(getattr(s, 'fps', 30) or 30)
+                    fsize = int(getattr(s, '_filesize', 0) or 0)
+                    if not fsize and getattr(s, 'bitrate', None) and duration:
+                        fsize = int(duration * int(s.bitrate) / 8)
+
+                    is_avc1 = ('avc1' in vcodec or 'h264' in vcodec.lower() or fid in ('160', '133', '134', '135', '136', '298', '137', '299'))
+                    is_mp4 = ('mp4' in mime)
+
+                    entry = {
+                        'format_id': fid,
+                        'resolution': f"{height}p",
+                        'height': height,
+                        'ext': 'mp4',
+                        'raw_ext': 'mp4' if is_mp4 else 'webm',
+                        'filesize': (fsize + audio_size) if fsize > 0 else 0,
+                        'video_filesize': fsize,
+                        'fps': fps,
+                        'badge': _quality_badge(height, fps),
+                        'note': _quality_badge(height, fps),
+                        'type': 'video',
+                        'is_avc1': is_avc1,
+                        'is_mp4': is_mp4,
+                        'url': s.url,
+                        'candidates': [s.url],
+                    }
+                    stream_map[fid] = entry
+                    stream_map[f"{height}p"] = entry
+
+                    existing = by_res.get(height)
+                    if not existing:
+                        by_res[height] = entry
+                    else:
+                        new_score = (2 if is_avc1 else (1 if is_mp4 else 0), fps, fsize)
+                        old_score = (2 if existing['is_avc1'] else (1 if existing['is_mp4'] else 0), existing['fps'], existing['video_filesize'])
+                        if new_score > old_score:
+                            by_res[height] = entry
+                            stream_map[f"{height}p"] = entry
+
+            formats = sorted(by_res.values(), key=lambda x: x['height'], reverse=True)
+            if not formats:
+                continue
+
+            public_formats = [
+                {
+                    'format_id': fmt['format_id'],
+                    'resolution': fmt['resolution'],
+                    'height': fmt['height'],
+                    'ext': 'mp4',
+                    'filesize': fmt['filesize'],
+                    'fps': fmt['fps'],
+                    'badge': fmt['badge'],
+                    'note': fmt['note'],
+                    'type': 'video'
+                }
+                for fmt in formats
+            ]
+
+            audio_formats = []
+            if best_audio:
+                stream_map['audio_m4a'] = {
+                    'format_id': 'audio_m4a',
+                    'resolution': 'Audio M4A',
+                    'ext': 'm4a',
+                    'filesize': best_audio['filesize'],
+                    'video_filesize': best_audio['filesize'],
+                    'type': 'audio_m4a',
+                    'url': best_audio['url'],
+                    'candidates': best_audio['candidates'],
+                    'is_m4a': best_audio['is_m4a']
+                }
+                stream_map['audio_mp3'] = {
+                    'format_id': 'audio_mp3',
+                    'resolution': 'Audio MP3',
+                    'ext': 'mp3',
+                    'filesize': best_audio['filesize'],
+                    'video_filesize': best_audio['filesize'],
+                    'type': 'audio_mp3',
+                    'url': best_audio['url'],
+                    'candidates': best_audio['candidates'],
+                    'is_m4a': best_audio['is_m4a']
+                }
+                audio_formats = [
+                    {
+                        'format_id': 'audio_mp3',
+                        'resolution': 'MP3 Audio',
+                        'ext': 'mp3',
+                        'filesize': best_audio['filesize'],
+                        'badge': '192 kbps',
+                        'note': 'Universal MP3 Audio',
+                        'type': 'audio'
+                    },
+                    {
+                        'format_id': 'audio_m4a',
+                        'resolution': 'M4A Audio',
+                        'ext': 'm4a',
+                        'filesize': best_audio['filesize'],
+                        'badge': 'Fast AAC',
+                        'note': 'Original Studio Audio (Instant)',
+                        'type': 'audio'
+                    }
+                ]
+
+            return {
+                'engine': f'pytubefix_{client_name.lower()}',
+                'video_id': vid,
+                'title': yt.title or f"YouTube Video ({vid})",
+                'author': yt.author or 'YouTube Channel',
+                'duration': duration,
+                'duration_string': format_duration(duration),
+                'thumbnail': f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+                'formats': public_formats,
+                'audio_formats': audio_formats,
+                'stream_map': stream_map,
+                'best_audio': best_audio
+            }
+        except Exception as e:
+            print(f"pytubefix ({client_name}) notice: {e}")
+            continue
+    return None
+
+
 def extract_metadata_fast(url):
     video_id = extract_video_id(url)
     if video_id:
@@ -696,18 +874,20 @@ def extract_metadata_fast(url):
         if cached and cached.get('formats'):
             return cached
 
-    # Race Invidious Companion (datacenter-safe VISIONOS+pot) and yt-dlp (visionos) without waiting on slower thread!
+    # Race all 3 engines concurrently: pytubefix ANDROID_VR (~0.75s), yt-dlp visionos (~1.8s), Invidious Companion (~2s)
     futures = {}
     inv_fut = None
     if video_id:
         inv_fut = _EXTRACTOR_POOL.submit(extract_via_invidious, video_id)
         futures[inv_fut] = 'invidious'
+    pt_fut = _EXTRACTOR_POOL.submit(extract_via_pytubefix_vr, url, video_id)
+    futures[pt_fut] = 'pytubefix_vr'
     ytdlp_fut = _EXTRACTOR_POOL.submit(extract_via_ytdlp, url, video_id)
     futures[ytdlp_fut] = 'ytdlp'
 
     winner = None
     try:
-        for fut in as_completed(futures, timeout=10):
+        for fut in as_completed(futures, timeout=14):
             name = futures[fut]
             try:
                 res = fut.result()
@@ -726,61 +906,7 @@ def extract_metadata_fast(url):
                 lambda f: _merge_invidious_into_cache(video_id, f.result()) if not f.cancelled() and not f.exception() else None
             )
         return winner
-
-    if not winner and video_id:
-        # Fallback: pytubefix ANDROID
-        try:
-            from pytubefix import YouTube
-            yt = YouTube(url, client='ANDROID')
-            duration = int(yt.length or 0)
-            formats = []
-            stream_map = {}
-            seen = set()
-            for s in yt.streams.filter(progressive=True):
-                if s.resolution and s.resolution not in seen:
-                    seen.add(s.resolution)
-                    h = int(s.resolution.rstrip('p'))
-                    fid = str(s.itag)
-                    entry = {
-                        'format_id': fid,
-                        'resolution': s.resolution,
-                        'height': h,
-                        'ext': 'mp4',
-                        'raw_ext': 'mp4',
-                        'filesize': s.filesize or 0,
-                        'video_filesize': s.filesize or 0,
-                        'fps': getattr(s, 'fps', 30) or 30,
-                        'badge': _quality_badge(h, getattr(s, 'fps', 30)),
-                        'note': 'Progressive MP4',
-                        'type': 'video',
-                        'progressive': True,
-                        'url': s.url,
-                        'candidates': [s.url]
-                    }
-                    formats.append(entry)
-                    stream_map[fid] = entry
-                    stream_map[s.resolution] = entry
-            if formats:
-                formats.sort(key=lambda x: x['height'], reverse=True)
-                winner = {
-                    'engine': 'pytubefix',
-                    'video_id': video_id,
-                    'title': yt.title or f"YouTube Video ({video_id})",
-                    'author': yt.author or 'YouTube Channel',
-                    'duration': duration,
-                    'duration_string': format_duration(duration),
-                    'thumbnail': f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
-                    'formats': formats,
-                    'audio_formats': [],
-                    'stream_map': stream_map,
-                    'best_audio': None
-                }
-        except Exception as e:
-            print(f"pytubefix fallback error: {e}")
-
-    if winner and video_id:
-        save_meta_cache(video_id, winner)
-    return winner
+    return None
 
 
 def download_stream_parallel(candidates, expected_size, target_path, progress_cb=None, num_chunks=6):
@@ -1210,11 +1336,35 @@ def index():
 
 @app.route('/api/diag')
 def diag():
+    probe_url = request.args.get('url')
+    probe_results = {}
+    if probe_url:
+        vid = extract_video_id(probe_url)
+        for name, fn in [
+            ("pytubefix_vr", lambda: extract_via_pytubefix_vr(probe_url, vid)),
+            ("invidious", lambda: extract_via_invidious(vid)),
+            ("ytdlp", lambda: extract_via_ytdlp(probe_url, vid))
+        ]:
+            t0 = time.time()
+            try:
+                r = fn()
+                probe_results[name] = {
+                    "ok": bool(r and r.get('formats')),
+                    "elapsed": round(time.time() - t0, 2),
+                    "formats": len(r.get('formats', [])) if r else 0
+                }
+            except Exception as e:
+                probe_results[name] = {
+                    "ok": False,
+                    "elapsed": round(time.time() - t0, 2),
+                    "error": str(e)[:200]
+                }
     return jsonify({
         "status": "ok",
-        "version": "2.0.0-turbo",
-        "engines": ["invidious_companion_parallel", "ytdlp_visionos_parallel", "multi_chunk_range_downloader"],
-        "ffmpeg": get_ffmpeg()
+        "version": "2.1.0-turbo",
+        "engines": ["pytubefix_android_vr_parallel", "invidious_companion_parallel", "ytdlp_visionos_parallel"],
+        "ffmpeg": get_ffmpeg(),
+        "probe": probe_results
     })
 
 
